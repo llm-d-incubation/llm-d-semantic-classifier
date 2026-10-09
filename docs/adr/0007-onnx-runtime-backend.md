@@ -56,6 +56,7 @@ Three choices worth recording:
 
 ## Status of the claim
 
-The headline "~6x" is true single-stream and **false at saturation**, which is the
-regime production runs in. See `docs/benchmarks/onnx-ab.md`. This ADR does not
-recommend adopting the backend; it records what was built and measured.
+The headline "~6x" is true only single-stream on ARM. Measured on x86 Sapphire
+Rapids at production concurrency (16 workers / 16 vCPU) the gain is **1.8x**.
+See `docs/benchmarks/onnx-ab.md`. This ADR does not recommend adopting the
+backend; it records what was built and measured.

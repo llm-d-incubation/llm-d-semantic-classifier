@@ -69,6 +69,53 @@ struct Signature {
     position_ids: bool,
 }
 
+/// CPU knobs worth attributing individually.
+///
+/// Defaults are the configuration measured as best in `docs/benchmarks/onnx-ab.md`;
+/// each is separately switchable because "we turned on five things and it got
+/// faster" is not a finding.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    /// Let ORT thread pools spin while idle. Off by default: see `load_tuned`.
+    pub spinning: bool,
+    /// Share one allocator arena across the session pool.
+    pub env_allocators: bool,
+    /// Treat denormal floats as zero.
+    pub flush_denormals: bool,
+    /// Use the tanh GELU approximation. Changes numerics.
+    pub approx_gelu: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            spinning: false,
+            env_allocators: true,
+            flush_denormals: true,
+            approx_gelu: false,
+        }
+    }
+}
+
+impl Tuning {
+    /// Read overrides from the environment, for A/B without a rebuild.
+    pub fn from_env() -> Self {
+        let on = |k: &str, d: bool| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(d)
+        };
+        let d = Tuning::default();
+        Self {
+            spinning: on("LLM_D_SC_ONNX_SPINNING", d.spinning),
+            env_allocators: on("LLM_D_SC_ONNX_ENV_ALLOC", d.env_allocators),
+            flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
+            approx_gelu: on("LLM_D_SC_ONNX_APPROX_GELU", d.approx_gelu),
+        }
+    }
+}
+
 /// A pool of ONNX sessions over one model.
 pub struct OnnxBackbone {
     pool: Vec<Mutex<Session>>,
@@ -98,13 +145,23 @@ impl OnnxBackbone {
         pool_size: usize,
         intra_threads: usize,
     ) -> Result<Self, OnnxError> {
+        Self::load_tuned(model_path, pool_size, intra_threads, Tuning::default())
+    }
+
+    /// As [`load`], with the CPU knobs exposed so each can be attributed.
+    pub fn load_tuned(
+        model_path: &Path,
+        pool_size: usize,
+        intra_threads: usize,
+        tuning: Tuning,
+    ) -> Result<Self, OnnxError> {
         let pool_size = pool_size.max(1);
         let mut pool = Vec::with_capacity(pool_size);
         let mut sig = None;
         let mut hidden = 0usize;
 
         for _ in 0..pool_size {
-            let session = Session::builder()
+            let builder = Session::builder()
                 .map_err(|e| OnnxError::Load(e.to_string()))?
                 // Level 3: constant folding, redundant-node elimination, and the
                 // fused Attention/LayerNorm/GELU kernels. This is the "graph
@@ -114,6 +171,58 @@ impl OnnxBackbone {
                 .map_err(|e| OnnxError::Load(e.to_string()))?
                 .with_intra_threads(intra_threads.max(1))
                 .map_err(|e| OnnxError::Load(e.to_string()))?
+                // One inter-op thread: a single-batch encoder graph has no
+                // independent branches worth running in parallel, and the default
+                // pool is per SESSION -- with one session per worker that is
+                // pool_size redundant thread pools.
+                .with_inter_threads(1)
+                .map_err(|e| OnnxError::Load(e.to_string()))?;
+
+            let builder = if tuning.spinning {
+                builder
+            } else {
+                // THE pool-scaling knob. ORT's thread pools SPIN while waiting for
+                // work. One spinning pool is a good trade; `pool_size` of them on
+                // a box whose cores are already all busy serving requests is not --
+                // the spinners compete with the forwards they are waiting for.
+                builder
+                    .with_intra_op_spinning(false)
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+                    .with_inter_op_spinning(false)
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+            };
+            let builder = if tuning.env_allocators {
+                // Share one arena across the pool instead of giving every session
+                // its own: N sessions otherwise means N arenas competing for the
+                // same memory bandwidth.
+                builder
+                    .with_env_allocators()
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+            } else {
+                builder
+            };
+            let builder = if tuning.flush_denormals {
+                // Denormals-as-zero. Free on CPU GEMM and removes a cliff where a
+                // single tiny activation costs hundreds of cycles.
+                builder
+                    .with_flush_to_zero()
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+            } else {
+                builder
+            };
+            let builder = if tuning.approx_gelu {
+                // Cheaper tanh GELU. CHANGES NUMERICS, so it only ships if the
+                // parity gate still passes -- which is exactly what the gate is
+                // for.
+                builder
+                    .with_approximate_gelu()
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+            } else {
+                builder
+            };
+
+            let mut builder = builder;
+            let session = builder
                 .commit_from_file(model_path)
                 .map_err(|e| OnnxError::Load(e.to_string()))?;
 

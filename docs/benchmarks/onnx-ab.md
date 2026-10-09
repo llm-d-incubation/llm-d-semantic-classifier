@@ -52,6 +52,51 @@ a rotating start index moved 8-worker throughput from 946.3 to 946.3 /s -- i.e.
 not at all. The hypothesis was wrong and the fix was kept only because it is
 correct, not because it helped.
 
+## x86 -- the architecture that actually matters
+
+Re-measured on **Intel Xeon Sapphire Rapids (AVX-512)**, OpenShift pod limited to
+16 vCPU, `onnxruntime 1.30.0` linux-x64 (same version as the ARM run, so this is
+engine-to-engine, not version-to-version). Same model, same corpus, parity
+**4.359e-7**.
+
+| workers | candle | onnxruntime | ratio |
+|---:|---:|---:|---:|
+| 1 | 34.0 /s | 79.0 /s | 2.32x |
+| 4 | 127.7 /s | 259.4 /s | 2.03x |
+| 8 | 234.0 /s | 425.2 /s | 1.82x |
+| 16 | 428.9 /s | 770.7 /s | **1.80x** |
+| 16 (tuned) | 428.9 /s | 802.6 /s | **1.87x** |
+
+**The ARM number did not transfer.** 5.02x single-stream on Apple silicon becomes
+2.32x on Xeon, and 2.62x saturated becomes 1.87x. I predicted the x86 ratio could
+go either way because MLAS has AVX-512 paths ARM lacks; it went DOWN, which means
+candle's portable `gemm` benefits more from AVX-512 than ORT's already-tuned
+kernels do. Had this been published from the ARM measurement alone it would have
+overstated the production gain by ~2.7x.
+
+candle's 428.9 /s here sits beside the cluster's measured 480 cls/sec/replica,
+which is what makes this the right row to project from.
+
+### Thread shape: measured, not assumed (x86, 16 concurrent)
+
+| configuration | throughput |
+|---|---:|
+| **16 sessions x 1 thread, spinning off** | **802.6 /s** |
+| 16 sessions x 1 thread, spinning on | 783.0 /s |
+| 8 sessions x 2 threads | 589.9 /s |
+| 4 sessions x 4 threads | 410.2 /s |
+
+**One single-threaded session per worker is 2x better than four wide ones.**
+Parallelism belongs at the request level, not inside the forward -- the same
+conclusion llm-d-sc already reached for candle with `RAYON_NUM_THREADS=1`. The
+remaining knobs are noise: spinning off +2.5%, approximate GELU -2.9%,
+env-allocators and denormals-as-zero within run-to-run variance.
+
+`with_inter_threads(1)` is the one that paid: on ARM it moved 16-worker
+throughput from 1223.7 to 1485.4 /s (**+21%**). A single-batch encoder graph has
+no independent branches worth an inter-op pool, and the default pool is created
+PER SESSION -- with one session per worker that is `pool_size` redundant pools.
+
 ## What this means for production
 
 llm-d-sc runs **16 workers on 16 vCPU at saturation** -- the bottom row, not the
@@ -60,11 +105,13 @@ candle figure of 573 /s, which makes that row the right one to project from:
 
 | | today | with ONNX |
 |---|---:|---:|
-| per replica | 480 cls/s | **~1,020 cls/s** |
-| per vCPU | 28 | **~60** |
-| realistic gain | - | **~2.1x** |
+| per replica | 480 cls/s | **~865 cls/s** |
+| per vCPU | 28 | **~50** |
+| realistic gain | - | **~1.8x** |
 
-Not 6x. **~2x**, and only in the regime that matters.
+Not 6x. **~1.8x** on the real architecture at the real concurrency. Every step
+away from the flattering measurement cost roughly half the headline: 5.0x single
+stream on ARM -> 2.6x saturated on ARM -> 1.8x saturated on x86.
 
 ## INT8 dynamic quantisation: rejected
 
@@ -77,8 +124,9 @@ accuracy loss" from LLM literature.
 
 ## Caveats
 
-- ARM only. The x86 ratio must be re-measured before this informs planning;
-  MLAS has AVX-512 paths that do not exist here. Blocked on waldorf RBAC.
+- x86 figures come from a pod on a shared 160-core node (load average ~10 during
+  the run), so absolute numbers carry neighbour noise; the RATIO is measured
+  within the same run on both engines and is the transferable quantity.
 - n=1 per configuration.
 - Encoder only. The ONNX export covers the backbone; the classification head and
   anchor ranking stay in Rust.

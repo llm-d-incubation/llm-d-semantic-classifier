@@ -379,8 +379,13 @@ impl Embedder {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(1);
                     Backbone::Onnx(Box::new(
-                        crate::onnx::OnnxBackbone::load(&p, workers, intra)
-                            .map_err(EmbeddingError::Onnx)?,
+                        crate::onnx::OnnxBackbone::load_tuned(
+                            &p,
+                            workers,
+                            intra,
+                            crate::onnx::Tuning::from_env(),
+                        )
+                        .map_err(EmbeddingError::Onnx)?,
                     ))
                 }
                 _ => Backbone::load(vb.clone(), &config)?,
