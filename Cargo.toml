@@ -74,6 +74,13 @@ tiny_http = { version = "0.12", optional = true }
 ureq = { version = "2", default-features = false, optional = true }
 
 [features]
+# ONNX is a DEFAULT feature so the faster executor is the one a normal build
+# gets. It is safe to default because `ort` is `load-dynamic`: the library is
+# dlopen'd on first Session creation, not at link or startup, so a deployment
+# with no onnx/model.onnx in its ModelCar never touches it and runs exactly as
+# before on candle. Turn it off with --no-default-features to drop the
+# dependency entirely.
+default = ["onnx"]
 onnx = ["dep:ort"]
 # Enables the Redis-backed semantic (L2) cache tier.
 redis-semantic = ["dep:redis", "dep:r2d2"]
