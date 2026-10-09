@@ -76,6 +76,15 @@ struct Signature {
 /// faster" is not a finding.
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
+    /// Offload to a hardware execution provider when one is compiled in.
+    ///
+    /// The research reports recommend GPU/TensorRT paths. This is the seam for
+    /// them -- CUDA and TensorRT need an onnxruntime built with those EPs, which
+    /// a CPU-deployed service does not carry, but the SELECTION is implemented
+    /// here rather than argued about. CoreML is the one buildable on developer
+    /// hardware, and is enough to answer the underlying question: does offloading
+    /// a 22.7M-parameter encoder to an accelerator help at all?
+    pub accelerator: bool,
     /// Let ORT thread pools spin while idle. Off by default: see `load_tuned`.
     pub spinning: bool,
     /// Share one allocator arena across the session pool.
@@ -89,6 +98,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            accelerator: false,
             spinning: false,
             env_allocators: true,
             flush_denormals: true,
@@ -108,6 +118,7 @@ impl Tuning {
         };
         let d = Tuning::default();
         Self {
+            accelerator: on("LLM_D_SC_ONNX_ACCELERATOR", d.accelerator),
             spinning: on("LLM_D_SC_ONNX_SPINNING", d.spinning),
             env_allocators: on("LLM_D_SC_ONNX_ENV_ALLOC", d.env_allocators),
             flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
@@ -216,6 +227,18 @@ impl OnnxBackbone {
                 // for.
                 builder
                     .with_approximate_gelu()
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
+            } else {
+                builder
+            };
+
+            // Hardware EP, when compiled in AND asked for. Registered BEFORE
+            // commit so ORT can partition the graph; ops the EP cannot take stay
+            // on CPU, which is why this is an accelerator rather than a switch.
+            #[cfg(feature = "onnx-coreml")]
+            let builder = if tuning.accelerator {
+                builder
+                    .with_execution_providers([ort::ep::CoreML::default().build()])
                     .map_err(|e| OnnxError::Load(e.to_string()))?
             } else {
                 builder

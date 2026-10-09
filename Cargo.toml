@@ -82,6 +82,10 @@ ureq = { version = "2", default-features = false, optional = true }
 # dependency entirely.
 default = ["onnx"]
 onnx = ["dep:ort"]
+# Hardware execution providers. Each needs an onnxruntime build that carries the
+# EP, so they are opt-in: enabling one here and running against a CPU-only
+# library fails at session creation rather than silently falling back.
+onnx-coreml = ["onnx", "ort/coreml"]
 # Enables the Redis-backed semantic (L2) cache tier.
 redis-semantic = ["dep:redis", "dep:r2d2"]
 # Builds the interactive demo playground binary (llm-d-sc-playground): a local

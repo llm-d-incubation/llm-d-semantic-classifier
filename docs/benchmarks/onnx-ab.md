@@ -190,6 +190,35 @@ INT8 is therefore closed on **speed**, not on accuracy -- a stronger and more
 useful conclusion than the first one. The 4x size reduction is the only benefit,
 and an 87 MB ModelCar is not a constraint.
 
+## Hardware acceleration: implemented, and 2.7x SLOWER
+
+The research reports recommend GPU/TensorRT paths and fused attention kernels.
+`Tuning::accelerator` is the seam for them; CUDA and TensorRT need an onnxruntime
+built with those EPs, which a CPU-deployed service does not carry, so **CoreML**
+was used -- the one accelerator EP buildable and runnable on developer hardware,
+and enough to answer the underlying question.
+
+| execution provider | throughput | p50 | parity |
+|---|---:|---:|---:|
+| CPU (default) | 242.4 /s | 1.93 ms | 6.817e-7 |
+| CoreML accelerator | 89.6 /s | 7.85 ms | 6.282e-7 |
+| | **0.37x** | 4.1x worse | |
+
+**Offloading a 22.7M-parameter encoder to an accelerator makes it 2.7x slower.**
+Per-call kernel launch and host<->device transfer dominate when the compute per
+request is this small; the accelerator spends more time being fed than computing.
+Parity holds, so this is a performance result, not a correctness one.
+
+That mechanism is architecture-independent and is the same reason a CUDA EP would
+not pay here: the model is too small for the offload to amortise. It also
+subsumes the "fused attention kernel" recommendation -- fused attention is what
+an accelerator EP provides, and the accelerator path is a net loss.
+
+This is now measured rather than argued. The earlier justification for excluding
+GPU was a DEPLOYMENT argument (the classifier shares a node with the vLLM
+instance a GPU exists to serve); that argument still holds, but it is no longer
+the only evidence.
+
 ## Caveats
 
 - x86 figures come from a pod on a shared 160-core node (load average ~10 during
