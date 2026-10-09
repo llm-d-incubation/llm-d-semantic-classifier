@@ -296,6 +296,59 @@ GPU was a DEPLOYMENT argument (the classifier shares a node with the vLLM
 instance a GPU exists to serve); that argument still holds, but it is no longer
 the only evidence.
 
+## Memory: the session pool DOES duplicate weights
+
+The research's "memory offload" item targets models larger than device memory,
+which an 87 MB encoder is not. But the pool I built created a real memory
+question of its own, so it was measured rather than waved away.
+
+Resident set, one session per worker, after touching each session:
+
+| pool | fp32 RSS | per session | INT8 RSS | per session |
+|---:|---:|---:|---:|---:|
+| 1 | 75 MB | 75.1 | 75 MB | 74.9 |
+| 4 | 209 MB | 52.2 | 158 MB | 39.6 |
+| 16 | **744 MB** | 46.5 | **486 MB** | 30.4 |
+
+**16 workers cost ~744 MB resident for a 91 MB graph.** The deploy manifests
+request 1Gi, so this is close to the line and was previously undocumented.
+**Size replica memory by worker count, not by model size.**
+
+The one dial ORT exposes is per-session weight pre-packing. Turning it off:
+
+| | throughput | RSS @16 |
+|---|---:|---:|
+| prepacking on (default) | 182.2 /s | 744 MB |
+| prepacking off | 113.6 /s | 744 MB |
+
+**Saves nothing and costs 38%.** The duplication is not pre-packing; it is the
+weights themselves, and it is irreducible with the knobs available. The usable
+lever is INT8, which cuts resident memory 35% (744 -> 486 MB) as well as being
+faster -- so INT8 is the answer to the memory item as well as the speed one.
+
+## Distillation: upside measured, and INT8 already has it
+
+Distillation means training a new model, which is not a runtime change -- but
+its upside is bounded by what a shallower encoder costs to RUN, and that is
+measurable in minutes instead of days. Truncated exports (timing only; these are
+untrained and not accurate):
+
+| layers | rows/s | vs 6-layer |
+|---:|---:|---:|
+| 6 (current) | 179.0 | 1.00x |
+| 4 | 268.7 | 1.50x |
+| 3 | 354.3 | **1.98x** |
+| 2 | 519.2 | 2.90x |
+
+A 3-layer student -- the usual distillation target, half the depth -- would buy
+**1.98x**. INT8 already delivers **2.06x**, with no training run, no accuracy
+risk, and no second checkpoint to version and pin.
+
+So distillation's entire realistic upside is already captured, for free, by a
+build-time export flag. That is a measured reason to decline it rather than an
+architectural opinion. (MiniLM-L6 is also itself a distilled model at 22.7M --
+smaller than the DistilBERT the reports propose as the win.)
+
 ## Caveats
 
 - x86 figures come from a pod on a shared 160-core node (load average ~10 during

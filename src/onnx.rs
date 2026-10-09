@@ -93,6 +93,15 @@ pub struct Tuning {
     pub flush_denormals: bool,
     /// Use the tanh GELU approximation. Changes numerics.
     pub approx_gelu: bool,
+    /// Let ORT pre-pack weights into a GEMM-friendly layout.
+    ///
+    /// Pre-packing is per SESSION, so with one session per worker it is the
+    /// main reason a 91 MB graph costs 744 MB resident at 16 workers. Turning
+    /// it off is the memory/throughput dial this deployment actually has --
+    /// the research's "offload" item has no object on an 87 MB model, but
+    /// weight duplication across a session pool is a real memory problem that
+    /// the pool itself created.
+    pub prepacking: bool,
 }
 
 impl Default for Tuning {
@@ -103,6 +112,7 @@ impl Default for Tuning {
             env_allocators: true,
             flush_denormals: true,
             approx_gelu: false,
+            prepacking: true,
         }
     }
 }
@@ -123,6 +133,7 @@ impl Tuning {
             env_allocators: on("LLM_D_SC_ONNX_ENV_ALLOC", d.env_allocators),
             flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
             approx_gelu: on("LLM_D_SC_ONNX_APPROX_GELU", d.approx_gelu),
+            prepacking: on("LLM_D_SC_ONNX_PREPACK", d.prepacking),
         }
     }
 }
@@ -221,6 +232,13 @@ impl OnnxBackbone {
                     .map_err(|e| OnnxError::Load(e.to_string()))?
             } else {
                 builder
+            };
+            let builder = if tuning.prepacking {
+                builder
+            } else {
+                builder
+                    .with_prepacking(false)
+                    .map_err(|e| OnnxError::Load(e.to_string()))?
             };
             let builder = if tuning.approx_gelu {
                 // Cheaper tanh GELU. CHANGES NUMERICS, so it only ships if the
