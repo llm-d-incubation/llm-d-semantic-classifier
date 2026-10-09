@@ -130,6 +130,7 @@ impl Tuning {
 /// A pool of ONNX sessions over one model.
 pub struct OnnxBackbone {
     pool: Vec<Mutex<Session>>,
+    quantised: bool,
     /// Rotating start index for session acquisition.
     ///
     /// Scanning from 0 every time looks harmless and is not: every thread then
@@ -280,10 +281,19 @@ impl OnnxBackbone {
 
         Ok(Self {
             pool,
+            quantised: model_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.contains("int8")),
             next: AtomicUsize::new(0),
             sig: sig.expect("pool_size >= 1"),
             hidden,
         })
+    }
+
+    /// Whether the resident graph is a quantised export, for the READY line.
+    pub fn is_quantised(&self) -> bool {
+        self.quantised
     }
 
     /// Hidden size as declared by the graph, 0 when the export leaves it dynamic.

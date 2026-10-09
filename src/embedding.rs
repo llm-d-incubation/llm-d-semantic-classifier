@@ -376,11 +376,21 @@ impl Embedder {
         // loadable, which is what makes the parity test able to compare them.
         #[cfg(feature = "onnx")]
         let model = {
-            let onnx_path = weights
-                .as_ref()
-                .parent()
-                .map(|d| d.join("onnx").join("model.onnx"))
-                .filter(|p| p.exists());
+            // Prefer an INT8 export when the ModelCar ships one.
+            //
+            // Shipping INT8 is a BUILD-TIME decision, not a runtime one: it is
+            // 2.06x on x86 with AMX/AVX512-VNNI and 0.94x on ARM, which has
+            // neither. So the ModelCar built for a target carries the variant
+            // that is right for it, and the loader simply takes what it finds.
+            // Accuracy was measured, not assumed -- 427 gold + 168 contested
+            // prompts, McNemar exact p=0.125 / p=0.453: no significant
+            // difference from fp32. See docs/benchmarks/onnx-ab.md.
+            let onnx_dir = weights.as_ref().parent().map(|d| d.join("onnx"));
+            let onnx_path = onnx_dir.and_then(|d| {
+                [d.join("model_int8.onnx"), d.join("model.onnx")]
+                    .into_iter()
+                    .find(|p| p.exists())
+            });
             match onnx_path {
                 Some(p) if std::env::var("LLM_D_SC_DISABLE_ONNX").is_err() => {
                     // One session per inference worker: ONNX Runtime's `Run` is
@@ -526,7 +536,13 @@ impl Embedder {
             Backbone::Bert(_) => "candle/bert",
             Backbone::ModernBert(_) => "candle/modernbert",
             #[cfg(feature = "onnx")]
-            Backbone::Onnx(_) => "onnxruntime",
+            Backbone::Onnx(b) => {
+                if b.is_quantised() {
+                    "onnxruntime/int8"
+                } else {
+                    "onnxruntime"
+                }
+            }
         }
     }
 

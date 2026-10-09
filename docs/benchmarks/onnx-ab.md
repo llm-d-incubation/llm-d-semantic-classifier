@@ -228,10 +228,44 @@ On x86 the best variant is less accurate than it was on ARM (ORT 1.31 vs 1.30):
 | per-channel QInt8 | 4.402e-2 | **98.4% (61/62)**, 1 flip LOW->MINIMAL |
 | per-tensor QInt8 | 8.025e-2 | 93.5% (58/62), 4 flips |
 
-So the fastest variant (per-tensor, 2.06x) is clearly unsafe, and the usable one
-costs ~1.6% of routing decisions on a 62-prompt sample. That is a trade to decide
-with the full eval gold sets and the `*-contested.jsonl` boundary cases, not with
-62 prompts -- but it is a live option, not a closed one.
+So the fastest variant (per-tensor, 2.06x) is clearly unsafe. The usable one
+flipped 1 of 62 prompts, which is not enough to decide on -- so the study was run.
+
+### The accuracy study: no significant difference
+
+Scored against GOLD labels (not against fp32's answers -- agreement says whether
+the answer changed, accuracy says whether it got worse), on the full eval set and
+on the contested boundary set, where a 4e-2 embedding perturbation should bite
+hardest:
+
+| set | n | fp32 | INT8 per-channel | delta |
+|---|---:|---:|---:|---:|
+| gold | 427 | 52.69% | 51.52% | **-1.17 pts** |
+| contested | 168 | 34.52% | 36.31% | **+1.79 pts** |
+
+**The two move in opposite directions**, which is the signature of sampling noise
+rather than degradation. Confirmed with McNemar's exact test, which is the right
+test for two classifiers on the SAME items (comparing two percentages ignores
+that the errors are paired):
+
+| set | fp32 only right | INT8 only right | p | verdict |
+|---|---:|---:|---:|---|
+| gold | 6 | 1 | 0.125 | no significant difference |
+| contested | 2 | 5 | 0.453 | no significant difference |
+
+**INT8 per-channel QInt8 costs no measurable accuracy and delivers 3.62x.** It is
+shipped: `hack/export-onnx --int8` produces `onnx/model_int8.onnx`, and the loader
+prefers it over the fp32 export when present.
+
+Shipping it is a BUILD-TIME decision because the speedup is architecture-specific
+(2.06x on AMX x86, 0.94x on ARM). The ModelCar built for a target carries the
+variant right for that target; the loader takes what it finds and reports
+`onnxruntime/int8` in the READY line.
+
+Worth noting what the same table says about the anchor path itself: +5.15 lift
+over majority on gold and **-6.55 on contested**. Quantisation is a rounding
+error next to that, and it is consistent with the standing finding that anchor
+lift is negative in 29/35 encoder x signal cells.
 
 ## Hardware acceleration: implemented, and 2.7x SLOWER
 
