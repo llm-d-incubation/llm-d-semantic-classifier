@@ -10,6 +10,7 @@
 #![cfg(feature = "onnx")]
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use llm_d_sc::embedding::Embedder;
 use llm_d_sc::onnx::{OnnxBackbone, Tuning};
@@ -43,7 +44,16 @@ fn ort_available() -> bool {
     }
 }
 
+/// Backend selection is an ENV VAR, which is process-global, so two tests
+/// toggling it concurrently stomp each other -- a real race that made
+/// `onnx_embedding_matches_candle_end_to_end` fail intermittently with
+/// `left: "candle/bert", right: "onnxruntime"` as soon as a second test
+/// started calling `load`. Serialise the toggle-and-load; the env var is the
+/// right operator-facing switch but a poor concurrent-test fixture.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn load(dir: &Path, onnx: bool) -> Embedder {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if onnx {
         std::env::remove_var("LLM_D_SC_DISABLE_ONNX");
     } else {
@@ -177,4 +187,50 @@ fn session_pool_is_wide_and_concurrent() {
             });
         }
     });
+}
+
+/// `embed_many` must agree with `embed` row for row, IN INPUT ORDER.
+///
+/// Two ways this can silently break: pooling the batch's padding into a short
+/// row, and returning results in bucketed order. The second is the nastier --
+/// every vector is individually correct, so only a per-row comparison catches
+/// it, and the symptom downstream is "the classifier mislabels things".
+#[test]
+fn embed_many_matches_embed_and_preserves_order() {
+    if !ort_available() {
+        return;
+    }
+    let dir = fixture();
+    let e = load(&dir, true);
+    assert_eq!(e.engine(), "onnxruntime");
+
+    // Deliberately unsorted lengths spanning more than one batch, so bucketing
+    // actually reorders and padding actually happens.
+    let texts: Vec<&str> = vec![
+        "t0",
+        "t1 t2 t3 t4 t5 t6 t7 t8 t9 t10",
+        "t11",
+        "t12 t13",
+        "t14 t15 t16 t17 t18 t19 t20",
+        "t21",
+        "t22 t23 t24",
+        "t25 t26 t27 t28 t29 t30 t31 t32 t33",
+        "t34",
+    ];
+    let batched = e.embed_many(&texts).expect("embed_many");
+    assert_eq!(batched.len(), texts.len());
+    for (i, t) in texts.iter().enumerate() {
+        let single = e.embed(t).expect("embed");
+        assert_eq!(single.len(), batched[i].len(), "dim mismatch at {i}");
+        let worst = single
+            .iter()
+            .zip(&batched[i])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "row {i} ({t:?}) differs by {worst:.3e}: batching changed the answer \
+             or the results came back permuted"
+        );
+    }
 }

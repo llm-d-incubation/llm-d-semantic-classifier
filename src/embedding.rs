@@ -559,6 +559,68 @@ impl Embedder {
         pool_and_normalize(&sequence, &attention_mask)
     }
 
+    /// Embed many texts in one call, length-bucketed.
+    ///
+    /// NOT on the per-request serving path, and deliberately so: measured at
+    /// 0.24x naive and +6% at its length-sorted ceiling (docs/benchmarks/
+    /// onnx-ab.md), batching a single-forward encoder pays padding for a
+    /// throughput gain that is not there. An online coalescer would also have
+    /// to HOLD a request waiting for same-length peers, adding latency to a
+    /// routing decision that sits in front of generation.
+    ///
+    /// It is a real API because BULK callers -- eval harnesses, anchor
+    /// prototyping, offline re-scoring -- have no latency budget and do get the
+    /// +6%. Results come back in input order regardless of how they were
+    /// bucketed; a batch API that permuted its output would be a trap.
+    ///
+    /// Falls back to one-at-a-time on the candle backbone, which has no batched
+    /// forward: correctness first, and the caller's loop is no slower than
+    /// their own would have been.
+    pub fn embed_many(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        #[cfg(feature = "onnx")]
+        if let Backbone::Onnx(be) = &self.model {
+            let mut enc: Vec<(usize, Vec<u32>, Vec<u32>)> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let (ids, mask) = self
+                        .tokenizer
+                        .tokenize_with_mask(t)
+                        .map_err(EmbeddingError::Tokenizer)?;
+                    Ok((i, ids, mask))
+                })
+                .collect::<Result<_, EmbeddingError>>()?;
+            // Bucket by length so a short prompt does not pay for a long one.
+            enc.sort_by_key(|(_, ids, _)| ids.len());
+            let mut out = vec![Vec::new(); texts.len()];
+            for chunk in enc.chunks(BATCH_WIDTH) {
+                let rows: Vec<Vec<u32>> = chunk.iter().map(|(_, i, _)| i.clone()).collect();
+                let (_, l, hidden, data) = be.forward_batch(&rows).map_err(EmbeddingError::Onnx)?;
+                for (slot, (orig, ids, mask)) in chunk.iter().enumerate() {
+                    // Pool only this row's real tokens: the batch was padded to
+                    // `l`, and pooling the padding is the exact defect the
+                    // single-item path was fixed for.
+                    let base = slot * l * hidden;
+                    let mut acc = vec![0f32; hidden];
+                    let mut n = 0f32;
+                    for (t, &m) in mask.iter().enumerate().take(ids.len()) {
+                        if m == 0 {
+                            continue;
+                        }
+                        n += 1.0;
+                        for k in 0..hidden {
+                            acc[k] += data[base + t * hidden + k];
+                        }
+                    }
+                    let norm = (acc.iter().map(|x| x * x).sum::<f32>()).sqrt().max(1e-12);
+                    out[*orig] = acc.iter().map(|x| x / n / (norm / n)).collect();
+                }
+            }
+            return Ok(out);
+        }
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
+
     /// As [`embed_ids`], with an explicit attention mask.
     ///
     /// Exists because `embed_ids` cannot know which of its IDs are padding --
@@ -652,6 +714,13 @@ impl Embedder {
         self.embed_ids_masked(ids, &mask)
     }
 }
+
+/// Rows per batched forward in [`Embedder::embed_many`].
+///
+/// 8 because the measured curve peaks at 2-4 and is still break-even at 8,
+/// while larger batches lose to padding even after length-sorting (0.73x at 16).
+#[cfg(feature = "onnx")]
+const BATCH_WIDTH: usize = 8;
 
 /// Masked mean-pool then L2-normalize, as `modules.json` declares.
 ///
