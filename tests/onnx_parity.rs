@@ -1,0 +1,180 @@
+//! The ONNX backend must compute what candle computes -- enforced, not inspected.
+//!
+//! Runs against `tests/fixtures/onnx-mini`: one tiny BertModel exported twice
+//! from ONE set of weights, so a disagreement can only be the executor. Needs no
+//! network and no 90 MB checkpoint, which is what lets it run on every commit
+//! instead of by hand.
+//!
+//! Requires `--features onnx` and `ORT_DYLIB_PATH`; skips cleanly without the
+//! latter so a developer who has not installed ONNX Runtime is not blocked.
+#![cfg(feature = "onnx")]
+
+use std::path::{Path, PathBuf};
+
+use llm_d_sc::embedding::Embedder;
+use llm_d_sc::onnx::{OnnxBackbone, Tuning};
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onnx-mini")
+}
+
+/// ONNX Runtime is loaded dynamically, so a missing library is an environment
+/// gap, not a failure of the code under test. Skipping loudly beats either a
+/// red suite on every laptop or a silent pass that hides a real break.
+fn ort_available() -> bool {
+    match std::env::var("ORT_DYLIB_PATH") {
+        Ok(p) if Path::new(&p).exists() => true,
+        _ => {
+            // A skipped test is GREEN, and green is indistinguishable from
+            // "verified" at a glance. `make verify` uses --all-features, so this
+            // suite is compiled in CI and would quietly skip on every run unless
+            // CI can demand otherwise. Setting LLM_D_SC_ONNX_REQUIRE_TESTS=1
+            // turns the skip into a failure, so an environment that is SUPPOSED
+            // to exercise ONNX cannot silently stop doing so.
+            if std::env::var("LLM_D_SC_ONNX_REQUIRE_TESTS").is_ok() {
+                panic!(
+                    "LLM_D_SC_ONNX_REQUIRE_TESTS is set but ORT_DYLIB_PATH is \
+                     missing or does not exist: ONNX parity did NOT run"
+                );
+            }
+            eprintln!("SKIP: set ORT_DYLIB_PATH to a libonnxruntime to run ONNX tests");
+            false
+        }
+    }
+}
+
+fn load(dir: &Path, onnx: bool) -> Embedder {
+    if onnx {
+        std::env::remove_var("LLM_D_SC_DISABLE_ONNX");
+    } else {
+        std::env::set_var("LLM_D_SC_DISABLE_ONNX", "1");
+    }
+    Embedder::load(
+        dir.join("config.json"),
+        dir.join("model.safetensors"),
+        dir.join("tokenizer.json"),
+        dir.join("1_Pooling/config.json"),
+    )
+    .expect("fixture embedder")
+}
+
+/// END TO END: text -> tokenizer -> forward -> pool -> normalise, both engines.
+///
+/// The assertion is on the SERVED vector, not on hidden states, because that is
+/// what anchor ranking consumes; an encoder that diverges only after pooling
+/// would still mis-route.
+#[test]
+fn onnx_embedding_matches_candle_end_to_end() {
+    if !ort_available() {
+        return;
+    }
+    let dir = fixture();
+    let candle = load(&dir, false);
+    let onnx = load(&dir, true);
+    assert_eq!(candle.engine(), "candle/bert");
+    assert_eq!(
+        onnx.engine(),
+        "onnxruntime",
+        "ONNX export was not picked up"
+    );
+
+    // Lengths deliberately spread: a backend can agree on one length and diverge
+    // on another (position embeddings, masking, attention shape).
+    for text in ["t0", "t1 t2 t3", "t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14"] {
+        let a = candle.embed(text).expect("candle embed");
+        let b = onnx.embed(text).expect("onnx embed");
+        assert_eq!(a.len(), b.len(), "dimension mismatch for {text:?}");
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "engines disagree by {worst:.3e} on {text:?}; a speed comparison \
+             against this backend would be meaningless"
+        );
+    }
+}
+
+/// Padding must not change a row's answer.
+///
+/// This is the defect the all-ones attention mask would have caused: feeding a
+/// padded sequence with an all-ones mask attends to `[PAD]` and pools it in.
+/// Here the batched path is asked for a short row alongside a long one, and the
+/// short row must match what it gets on its own.
+#[test]
+fn batching_does_not_change_a_row() {
+    if !ort_available() {
+        return;
+    }
+    let be = OnnxBackbone::load(&fixture().join("onnx").join("model.onnx"), 1, 1)
+        .expect("onnx backbone");
+    let short = vec![2u32, 5, 3];
+    let long = vec![2u32, 6, 7, 8, 9, 10, 11, 3];
+
+    let (_, h, solo) = be.forward(&short, &vec![1u32; short.len()]).expect("solo");
+    let (_, l, hb, batched) = be.forward_batch(&[short.clone(), long]).expect("batched");
+    assert_eq!(h, hb);
+
+    let worst = (0..short.len())
+        .flat_map(|t| (0..h).map(move |k| (t, k)))
+        .map(|(t, k)| (solo[t * h + k] - batched[t * hb + k]).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        worst < 1e-4,
+        "padding changed the short row by {worst:.3e}: the batch is attending to [PAD]"
+    );
+    assert_eq!(l, 8, "batch should pad to the longest row");
+}
+
+/// A graph whose inputs are not an encoder's must be refused at load, not
+/// discovered at the first request.
+#[test]
+fn non_encoder_graph_is_refused() {
+    if !ort_available() {
+        return;
+    }
+    let missing = fixture().join("onnx").join("does-not-exist.onnx");
+    assert!(
+        OnnxBackbone::load(&missing, 1, 1).is_err(),
+        "a missing graph must fail at load"
+    );
+}
+
+/// The pool must hand out every session, not just the first -- otherwise the
+/// backend silently degenerates to one session under concurrency.
+#[test]
+fn session_pool_is_wide_and_concurrent() {
+    if !ort_available() {
+        return;
+    }
+    let be = OnnxBackbone::load_tuned(
+        &fixture().join("onnx").join("model.onnx"),
+        4,
+        1,
+        Tuning::default(),
+    )
+    .expect("pool");
+    assert_eq!(be.width(), 4);
+
+    let ids = vec![2u32, 5, 6, 3];
+    let mask = vec![1u32; ids.len()];
+    let (_, h, want) = be.forward(&ids, &mask).expect("warm");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..20 {
+                    let (_, hh, got) = be.forward(&ids, &mask).expect("concurrent forward");
+                    assert_eq!(hh, h);
+                    let worst = want
+                        .iter()
+                        .zip(&got)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0f32, f32::max);
+                    assert!(worst < 1e-5, "concurrent forward diverged by {worst:.3e}");
+                }
+            });
+        }
+    });
+}

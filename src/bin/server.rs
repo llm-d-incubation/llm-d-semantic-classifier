@@ -47,9 +47,12 @@ fn main() -> io::Result<()> {
     })?;
 
     // Only a loaded+warmed classifier reaches here, so the server reports READY.
+    // The engine is READ from the classifier, never hardcoded: an operator must
+    // be able to tell from the logs which executor actually loaded.
+    let engine = classifier.engine();
     let server = ClassifyServer::bind_with_classifier(&listen, classifier)?;
     eprintln!(
-        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; READY (resident Candle classifier loaded and warmed)",
+        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; engine {engine}; READY (classifier loaded and warmed)",
         server.local_addr()
     );
 

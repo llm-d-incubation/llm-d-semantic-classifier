@@ -558,6 +558,17 @@ pub struct CandleClassifier {
 
 impl CandleClassifier {
     /// Build a Candle classifier from a resident embedder and the prototype set.
+    /// Which executor is resident behind this classifier.
+    ///
+    /// Exposed so startup can report the TRUTH rather than a hardcoded string.
+    /// A server that announces "Candle" while serving ONNX (or vice versa) makes
+    /// a silently-skipped backend indistinguishable from a working one -- the
+    /// same failure shape as the silent anchor fallback that once served a whole
+    /// campaign on the wrong taxonomy.
+    pub fn engine(&self) -> &'static str {
+        self.embedder.engine()
+    }
+
     pub fn new(embedder: crate::embedding::Embedder, prototypes: Vec<Prototype>) -> Self {
         Self::with_metrics(embedder, prototypes, Metrics::new())
     }

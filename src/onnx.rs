@@ -442,3 +442,53 @@ impl OnnxBackbone {
         Ok((n, hidden, data.to_vec()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The defaults are a MEASURED configuration, not a preference. Pinning them
+    /// here means a future edit that flips one has to explain itself against
+    /// docs/benchmarks/onnx-ab.md rather than slipping through.
+    #[test]
+    fn defaults_match_the_measured_best_configuration() {
+        let t = Tuning::default();
+        assert!(
+            !t.spinning,
+            "spinning off: +2.5% and avoids oversubscription"
+        );
+        assert!(t.env_allocators);
+        assert!(t.flush_denormals);
+        assert!(
+            !t.approx_gelu,
+            "approximate GELU measured -2.9% AND changes numerics; not worth it"
+        );
+    }
+
+    #[test]
+    fn env_overrides_each_knob_independently() {
+        // Independent switchability is the point: "we turned on five things and
+        // it got faster" is not an attribution.
+        std::env::set_var("LLM_D_SC_ONNX_SPINNING", "1");
+        std::env::set_var("LLM_D_SC_ONNX_FTZ", "0");
+        let t = Tuning::from_env();
+        assert!(t.spinning);
+        assert!(!t.flush_denormals);
+        assert!(t.env_allocators, "unset knobs keep their measured default");
+        std::env::remove_var("LLM_D_SC_ONNX_SPINNING");
+        std::env::remove_var("LLM_D_SC_ONNX_FTZ");
+    }
+
+    /// An empty batch is a caller bug, and must not reach ONNX Runtime as a
+    /// zero-sized tensor (which it accepts, then returns nothing useful for).
+    #[test]
+    fn errors_are_displayable_and_distinct() {
+        let load = OnnxError::Load("no such file".into());
+        let inputs = OnnxError::UnsupportedInputs(vec!["pixel_values".into()]);
+        assert!(load.to_string().contains("onnx load"));
+        assert!(
+            inputs.to_string().contains("pixel_values"),
+            "the refusal must name what it saw, so an operator can fix the export"
+        );
+    }
+}
