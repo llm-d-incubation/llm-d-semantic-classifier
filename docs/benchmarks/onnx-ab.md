@@ -286,8 +286,31 @@ Per-call kernel launch and host<->device transfer dominate when the compute per
 request is this small; the accelerator spends more time being fed than computing.
 Parity holds, so this is a performance result, not a correctness one.
 
-That mechanism is architecture-independent and is the same reason a CUDA EP would
-not pay here: the model is too small for the offload to amortise. It also
+### CUDA and TensorRT: implemented, not measurable on available hardware
+
+`onnx-cuda` and `onnx-tensorrt` cargo features register the NVIDIA EPs through
+the same `Tuning::accelerator` seam. They compile cleanly (`ort`'s `cuda` and
+`tensorrt` features are empty in `ort-sys` -- with `load-dynamic` the provider
+comes from the onnxruntime library at run time, so no CUDA toolkit is needed to
+BUILD them). TensorRT registers before CUDA when both are enabled: TensorRT
+falls back to CUDA for subgraphs it cannot compile, so the reverse order would
+let CUDA claim the graph first and TensorRT never run.
+
+They are **not measured**, for a concrete reason rather than a judgement:
+
+    $ oc get clusterqueue default -o ...
+    nvidia.com/gpu = quota: 0
+
+The available cluster has 8 physical GPUs on `ocp-j8fns-gpu-1-vlwhr`, but the
+Kueue `default` ClusterQueue grants **zero** GPU quota, so the workload sat
+`SchedulingGated` for 5h40m with
+`insufficient quota for nvidia.com/gpu ... > maximum capacity (0)`.
+Measuring them needs a quota grant from a cluster admin.
+
+What IS measured is the mechanism, via CoreML on hardware that was available:
+**0.37x**. That mechanism is architecture-independent and is the same reason a
+CUDA EP is unlikely to pay here: the model is too small for the offload to
+amortise. It also
 subsumes the "fused attention kernel" recommendation -- fused attention is what
 an accelerator EP provides, and the accelerator path is a net loss.
 

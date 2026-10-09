@@ -199,7 +199,37 @@ impl SessionSpec {
         } else {
             b
         };
-        #[cfg(feature = "onnx-coreml")]
+        // Hardware execution providers, registered before commit so ORT can
+        // partition the graph and leave unsupported ops on CPU.
+        //
+        // Each needs an onnxruntime BUILD carrying that EP -- the cargo
+        // features here only enable the Rust-side registration, because `ort`
+        // is load-dynamic and the provider itself comes from the library at
+        // run time. So enabling one and pointing ORT_DYLIB_PATH at a CPU-only
+        // build fails loudly at session creation rather than silently running
+        // on CPU while claiming otherwise.
+        #[cfg(feature = "onnx-tensorrt")]
+        let b = if t.accelerator {
+            // TensorRT first when both are present: it falls back to CUDA for
+            // anything it cannot compile, so registering it second would mean
+            // CUDA claimed the graph first and TensorRT never ran.
+            b.with_execution_providers([ort::ep::TensorRT::default().build()])
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        #[cfg(all(feature = "onnx-cuda", not(feature = "onnx-tensorrt")))]
+        let b = if t.accelerator {
+            b.with_execution_providers([ort::ep::CUDA::default().build()])
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        #[cfg(all(
+            feature = "onnx-coreml",
+            not(feature = "onnx-cuda"),
+            not(feature = "onnx-tensorrt")
+        ))]
         let b = if t.accelerator {
             b.with_execution_providers([ort::ep::CoreML::default().build()])
                 .map_err(|e| OnnxError::Load(e.to_string()))?
