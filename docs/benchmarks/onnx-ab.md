@@ -186,9 +186,52 @@ scaling costs real work. The published "2-5x, minimal accuracy loss" figures com
 from 7B-175B models where weight bandwidth dominates; that regime does not exist
 here.
 
-INT8 is therefore closed on **speed**, not on accuracy -- a stronger and more
-useful conclusion than the first one. The 4x size reduction is the only benefit,
-and an 87 MB ModelCar is not a constraint.
+### RETRACTED: that speed measurement was taken on ARM
+
+The conclusion above ("closed on speed") is **wrong**, and wrong for a reason I
+had already been burned by once. INT8's entire value on a modern server CPU comes
+from **AMX / AVX512-VNNI**, which Apple silicon does not have. Measuring a
+hardware-acceleration technique on hardware that lacks the acceleration, then
+declaring it useless, is the same ARM-does-not-transfer error that cost the
+5.02x -> 1.87x correction earlier in this document.
+
+Re-measured on **Intel Xeon Sapphire Rapids** (`amx_int8`, `amx_bf16`, `amx_tile`,
+`avx512_vnni` all present), onnxruntime 1.31.0, 1 thread:
+
+| variant | throughput | per forward | vs fp32 |
+|---|---:|---:|---:|
+| fp32 | 74.5 /s | 13.42 ms | 1.00x |
+| **INT8 per-channel QInt8** | **150.6 /s** | **6.64 ms** | **2.02x** |
+| INT8 per-tensor QInt8 | 153.5 /s | 6.51 ms | 2.06x |
+| INT8 per-channel QUInt8 | 74.8 /s | 13.37 ms | 1.00x |
+| INT8 per-tensor QUInt8 | 75.9 /s | 13.17 ms | 1.02x |
+
+**QUInt8 gets nothing** -- AMX/VNNI accelerates SIGNED int8. Picking the wrong
+quantisation type costs the entire benefit while looking like a valid attempt.
+
+And it holds at production concurrency (16 workers, 1 thread each):
+
+| | aggregate | vs candle (428.9 /s) |
+|---|---:|---:|
+| candle | 428.9 /s | 1.00x |
+| ONNX fp32 | 826.9 /s | 1.93x |
+| **ONNX + INT8 per-channel** | **1551.0 /s** | **3.62x** |
+
+INT8 nearly doubles the ONNX gain: **1.9x becomes 3.6x**.
+
+### The cost is real and needs a proper accuracy study
+
+On x86 the best variant is less accurate than it was on ARM (ORT 1.31 vs 1.30):
+
+| variant | max delta | label agreement |
+|---|---:|---:|
+| per-channel QInt8 | 4.402e-2 | **98.4% (61/62)**, 1 flip LOW->MINIMAL |
+| per-tensor QInt8 | 8.025e-2 | 93.5% (58/62), 4 flips |
+
+So the fastest variant (per-tensor, 2.06x) is clearly unsafe, and the usable one
+costs ~1.6% of routing decisions on a 62-prompt sample. That is a trade to decide
+with the full eval gold sets and the `*-contested.jsonl` boundary cases, not with
+62 prompts -- but it is a live option, not a closed one.
 
 ## Hardware acceleration: implemented, and 2.7x SLOWER
 
