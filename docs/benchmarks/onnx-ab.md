@@ -113,6 +113,35 @@ Not 6x. **~1.8x** on the real architecture at the real concurrency. Every step
 away from the flattering measurement cost roughly half the headline: 5.0x single
 stream on ARM -> 2.6x saturated on ARM -> 1.8x saturated on x86.
 
+## Micro-batching: measured, and it does not pay
+
+The research reports recommend a batching scheduler for "+20-30% throughput",
+citing vLLM continuous batching -- which interleaves DECODE steps and has no
+analogue in a single-forward encoder. Measured on our graph (`examples/onnx_batch`,
+ARM, 1 session, real prompt mix 3-256 tokens):
+
+| batch | naive rows/s | vs b=1 | pad waste | length-sorted rows/s | vs b=1 | pad waste |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 248.6 | 1.00x | 0% | 251.0 | 1.00x | 0% |
+| 2 | 172.6 | 0.69x | 37% | **266.8** | **1.06x** | 2% |
+| 4 | 118.6 | 0.48x | 57% | 264.7 | 1.05x | 7% |
+| 8 | 85.8 | 0.35x | 67% | 250.4 | 1.00x | 13% |
+| 16 | 64.5 | 0.26x | 74% | 182.4 | 0.73x | 33% |
+| 32 | 58.9 | 0.24x | 76% | 112.1 | 0.45x | 55% |
+
+**Naive batching is 4x WORSE at batch 32**, because right-padding to the longest
+row means every short prompt pays for the longest one it is grouped with -- 76% of
+computed tokens carry no information. Length-sorted bucketing, which is what a
+real micro-batcher would do, removes most of that and still tops out at **+6% at
+batch 2**, turning negative past batch 8.
+
+And +6% is the ceiling, not the estimate: online length-bucketing means HOLDING a
+request until same-length peers arrive, which adds latency to a routing decision
+that sits in front of generation. There is no per-call overhead to amortise here
+-- one 29-token encoder forward already saturates the kernels.
+
+Batching is not worth building for this workload.
+
 ## INT8 dynamic quantisation: rejected
 
 90 MB -> 22.9 MB (4x smaller), but embeddings move by **6.55e-2 per component** --

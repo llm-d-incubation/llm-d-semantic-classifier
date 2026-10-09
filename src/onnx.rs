@@ -273,6 +273,101 @@ impl OnnxBackbone {
         self.pool.len()
     }
 
+    /// Run a BATCHED forward over right-padded sequences.
+    ///
+    /// Exists to answer the research reports' batching recommendation with a
+    /// number instead of a citation. llm-d-sc hardcodes batch 1, so nothing calls
+    /// this on the serving path; it measures the ceiling a micro-batcher could
+    /// reach, which is the figure needed to decide whether building one is worth
+    /// it.
+    ///
+    /// Returns `(batch, padded_len, hidden, flattened [B, L, H])`. Rows shorter
+    /// than `L` are zero-padded and MASKED -- batching must not change any row's
+    /// answer, or the throughput gain is bought with wrong results.
+    pub fn forward_batch(
+        &self,
+        rows: &[Vec<u32>],
+    ) -> Result<(usize, usize, usize, Vec<f32>), OnnxError> {
+        let b = rows.len();
+        let l = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if b == 0 || l == 0 {
+            return Err(OnnxError::Run("empty batch".into()));
+        }
+        let mut ids = vec![0i64; b * l];
+        let mut mask = vec![0i64; b * l];
+        for (r, row) in rows.iter().enumerate() {
+            for (c, &t) in row.iter().enumerate() {
+                ids[r * l + c] = t as i64;
+                mask[r * l + c] = 1;
+            }
+        }
+
+        let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = Vec::with_capacity(4);
+        inputs.push((
+            "input_ids",
+            OrtTensor::from_array(([b, l], ids))
+                .map_err(|e| OnnxError::Run(e.to_string()))?
+                .into(),
+        ));
+        inputs.push((
+            "attention_mask",
+            OrtTensor::from_array(([b, l], mask))
+                .map_err(|e| OnnxError::Run(e.to_string()))?
+                .into(),
+        ));
+        if self.sig.token_type_ids {
+            inputs.push((
+                "token_type_ids",
+                OrtTensor::from_array(([b, l], vec![0i64; b * l]))
+                    .map_err(|e| OnnxError::Run(e.to_string()))?
+                    .into(),
+            ));
+        }
+        if self.sig.position_ids {
+            let pos: Vec<i64> = (0..b).flat_map(|_| 0..l as i64).collect();
+            inputs.push((
+                "position_ids",
+                OrtTensor::from_array(([b, l], pos))
+                    .map_err(|e| OnnxError::Run(e.to_string()))?
+                    .into(),
+            ));
+        }
+
+        let n_pool = self.pool.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n_pool;
+        let mut guard = None;
+        for k in 0..n_pool {
+            if let Ok(g) = self.pool[(start + k) % n_pool].try_lock() {
+                guard = Some(g);
+                break;
+            }
+        }
+        let mut session = match guard {
+            Some(g) => g,
+            None => self.pool[start]
+                .lock()
+                .map_err(|_| OnnxError::Run("session pool poisoned".into()))?,
+        };
+        let outputs = session
+            .run(inputs)
+            .map_err(|e| OnnxError::Run(e.to_string()))?;
+        let first = outputs
+            .iter()
+            .next()
+            .ok_or_else(|| OnnxError::Output("graph produced no outputs".into()))?;
+        let (shape, data) = first
+            .1
+            .try_extract_tensor::<f32>()
+            .map_err(|e| OnnxError::Output(e.to_string()))?;
+        let hidden = *shape.last().unwrap_or(&0) as usize;
+        if hidden == 0 || data.len() != b * l * hidden {
+            return Err(OnnxError::Output(format!(
+                "expected [{b}, {l}, H] got shape {shape:?}"
+            )));
+        }
+        Ok((b, l, hidden, data.to_vec()))
+    }
+
     /// Run one forward. Returns `(seq_len, hidden, flattened last_hidden_state)`.
     ///
     /// `mask` is taken as a parameter rather than assumed to be all-ones: an
