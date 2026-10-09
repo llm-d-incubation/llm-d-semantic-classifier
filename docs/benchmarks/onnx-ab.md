@@ -142,14 +142,53 @@ that sits in front of generation. There is no per-call overhead to amortise here
 
 Batching is not worth building for this workload.
 
-## INT8 dynamic quantisation: rejected
+## INT8 quantisation: four variants, then closed on speed
 
-90 MB -> 22.9 MB (4x smaller), but embeddings move by **6.55e-2 per component** --
-five orders of magnitude worse than FP32's 6.8e-7. For a cosine-ranked classifier
-that is enough to flip decisions near a taxonomy boundary. It cannot be adopted on
-a parity gate; it would need a full accuracy re-evaluation per classifier, which
-is the measurement the research reports assumed away when quoting "2-5x, minimal
-accuracy loss" from LLM literature.
+The first attempt used dynamic **per-tensor** QInt8, missed the parity gate by
+65x, and was closed there. That was premature -- per-tensor shares one scale
+across a whole weight matrix, and per-channel (one scale per output column) is
+the standard fix. The full sweep, against the fp32 ONNX reference:
+
+| variant | max abs delta | mean abs delta | min cosine | parity gate |
+|---|---:|---:|---:|---|
+| dynamic per-tensor  QInt8 | 6.551e-2 | 7.41e-3 | 0.9268 | FAIL |
+| **dynamic per-channel QInt8** | **1.604e-2** | **1.48e-3** | **0.9941** | FAIL |
+| dynamic per-tensor  QUInt8 | 7.272e-2 | 5.55e-3 | 0.8878 | FAIL |
+| dynamic per-channel QUInt8 | 6.709e-2 | 3.22e-3 | 0.9500 | FAIL |
+
+Per-channel is **4x better** than the variant first tried.
+
+### Embedding delta is the wrong gate for a shippable/not decision
+
+What matters for a cosine-ranked classifier is whether the argmax over anchors
+moves. Ranked against the ModelCar's own `anchors.json`:
+
+| variant | label agreement | flips |
+|---|---:|---|
+| **dynamic per-channel QInt8** | **100.0% (62/62)** | none |
+| dynamic per-tensor QInt8 | 93.5% (58/62) | 4, all adjacent-tier (HIGH->MODERATE, MINIMAL->LOW) |
+
+So per-channel INT8 is **decision-safe on this corpus** despite failing a 1e-3
+embedding gate. The embedding gate is right for proving two engines compute the
+same function; it is too strict for deciding whether a lossy variant may serve.
+
+### And it is irrelevant, because it is slower
+
+| variant | throughput (1 thread) | per forward | size |
+|---|---:|---:|---:|
+| fp32 | 246.1 /s | 4.06 ms | 91 MB |
+| INT8 per-channel | 230.7 /s | 4.34 ms | 23 MB |
+| | **0.94x** | | 4x smaller |
+
+**6% slower.** At 22.7M parameters the model is compute-bound, not
+bandwidth-bound, so shrinking the weights buys nothing while per-column dequant
+scaling costs real work. The published "2-5x, minimal accuracy loss" figures come
+from 7B-175B models where weight bandwidth dominates; that regime does not exist
+here.
+
+INT8 is therefore closed on **speed**, not on accuracy -- a stronger and more
+useful conclusion than the first one. The 4x size reduction is the only benefit,
+and an 87 MB ModelCar is not a constraint.
 
 ## Caveats
 
