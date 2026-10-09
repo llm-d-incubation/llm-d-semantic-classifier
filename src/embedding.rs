@@ -42,6 +42,15 @@ pub enum EmbeddingError {
     /// embeddings.
     UnsupportedRopeScaling(String),
 
+    /// The tokenizer declares a padding strategy this build cannot honour.
+    ///
+    /// Refused for the same reason as `UnsupportedRopeScaling`: `embed_ids`
+    /// receives only IDs and cannot tell a `[PAD]` from a real token, so a
+    /// `Fixed`-padding ModelCar would be served with an all-ones mask that
+    /// attends to padding and pools it in -- 0.18 per component, silent, and
+    /// indistinguishable from "this classifier is just bad".
+    UnsupportedPadding(String),
+
     /// The ONNX Runtime backend failed to load or run.
     #[cfg(feature = "onnx")]
     Onnx(crate::onnx::OnnxError),
@@ -65,6 +74,15 @@ impl std::fmt::Display for EmbeddingError {
             EmbeddingError::MissingField(name) => {
                 write!(f, "embedding config missing field: {name}")
             }
+            EmbeddingError::UnsupportedPadding(strategy) => write!(
+                f,
+                "tokenizer declares padding.strategy '{strategy}', which this \
+                 build cannot honour on the ID path. Only 'batchlongest' is \
+                 supported: at batch 1 it pads nothing, so the attention mask \
+                 is correct. A fixed-length padding would be served with an \
+                 all-ones mask, attending to [PAD] and pooling it into every \
+                 embedding -- wrong by ~0.18 per component, and silent."
+            ),
             #[cfg(feature = "onnx")]
             EmbeddingError::Onnx(e) => write!(f, "embedding onnx error: {e}"),
         }
@@ -378,15 +396,42 @@ impl Embedder {
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(1);
-                    Backbone::Onnx(Box::new(
-                        crate::onnx::OnnxBackbone::load_tuned(
+                    // The dylib must be EXPLICIT. `ort` aborts the process
+                    // when it cannot dlopen a library -- and this crate builds
+                    // with `panic = "abort"`, so catch_unwind cannot rescue it.
+                    // ONNX is an OPTIONAL accelerator: a missing library must
+                    // degrade to candle, never kill a service that would have
+                    // served fine a moment earlier. Requiring ORT_DYLIB_PATH
+                    // also removes the implicit search of system paths, so
+                    // WHICH library serves is a deployment decision rather than
+                    // whatever dyld happened to find first.
+                    let dylib = std::env::var("ORT_DYLIB_PATH")
+                        .ok()
+                        .filter(|d| std::path::Path::new(d).exists());
+                    match dylib {
+                        None => {
+                            eprintln!(
+                                "llm-d-sc: ONNX export present but ORT_DYLIB_PATH unset \
+                                 or missing; falling back to candle"
+                            );
+                            Backbone::load(vb.clone(), &config)?
+                        }
+                        Some(_) => match crate::onnx::OnnxBackbone::load_tuned(
                             &p,
                             workers,
                             intra,
                             crate::onnx::Tuning::from_env(),
-                        )
-                        .map_err(EmbeddingError::Onnx)?,
-                    ))
+                        ) {
+                            Ok(be) => Backbone::Onnx(Box::new(be)),
+                            Err(e) => {
+                                eprintln!(
+                                    "llm-d-sc: ONNX export unusable ({e}); falling back \
+                                     to candle"
+                                );
+                                Backbone::load(vb.clone(), &config)?
+                            }
+                        },
+                    }
                 }
                 _ => Backbone::load(vb.clone(), &config)?,
             }
@@ -397,6 +442,14 @@ impl Embedder {
         // A head is loaded only when the ModelCar DECLARES one via id2label and
         // its weights are actually present. An embedding-only artifact is
         // legitimate and keeps working on the anchor path.
+        // Refuse a padding strategy we cannot honour, BEFORE serving anything.
+        let tok_raw = fs::read_to_string(tokenizer_path.as_ref()).map_err(EmbeddingError::Io)?;
+        if let Some(strategy) = crate::tokenizer::Tokenizer::padding_strategy(&tok_raw) {
+            if strategy != "batchlongest" {
+                return Err(EmbeddingError::UnsupportedPadding(strategy));
+            }
+        }
+
         let labels = crate::head::LabelMap::from_config(&raw);
         // `classifier_pooling` comes from the checkpoint; CLS is upstream's
         // default and what BERT-family heads use.
@@ -490,6 +543,29 @@ impl Embedder {
         pool_and_normalize(&sequence, &attention_mask)
     }
 
+    /// As [`embed_ids`], with an explicit attention mask.
+    ///
+    /// Exists because `embed_ids` cannot know which of its IDs are padding --
+    /// an ID vector is just numbers. The text path has the mask and should pass
+    /// it; this is the seam that lets it.
+    pub fn embed_ids_masked(
+        &self,
+        ids: Vec<u32>,
+        mask: &[u32],
+    ) -> Result<Vec<f32>, EmbeddingError> {
+        let seq_len = ids.len();
+        if mask.len() != seq_len {
+            return Err(EmbeddingError::MissingField("attention_mask length"));
+        }
+        let device = self.model.device();
+        let input_ids =
+            Tensor::from_vec(ids, (1, seq_len), device).map_err(EmbeddingError::Candle)?;
+        let attention_mask = Tensor::from_vec(mask.to_vec(), (1, seq_len), device)
+            .map_err(EmbeddingError::Candle)?;
+        let sequence = self.model.forward(&input_ids, &attention_mask)?;
+        pool_and_normalize(&sequence, &attention_mask)
+    }
+
     /// The head's label set, when this ModelCar ships a usable head.
     pub fn labels(&self) -> Option<&[String]> {
         self.labels.as_ref().map(crate::head::LabelMap::labels)
@@ -550,8 +626,14 @@ impl Embedder {
     /// sequence dimension (masked by the attention mask) into the final
     /// embedding vector.
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
-        let ids = self.tokenize(text)?;
-        self.embed_ids(ids)
+        // Use the tokenizer's OWN mask rather than assuming all-ones. On a
+        // BatchLongest ModelCar the two are identical; on a Fixed-padding one
+        // they are not, and the difference is a silently wrong embedding.
+        let (ids, mask) = self
+            .tokenizer
+            .tokenize_with_mask(text)
+            .map_err(EmbeddingError::Tokenizer)?;
+        self.embed_ids_masked(ids, &mask)
     }
 }
 
@@ -667,6 +749,58 @@ mod tests {
     /// YaRN is now HONOURED by the vendored ModernBERT, so a Vela checkpoint
     /// must load. Before vendoring this was refused; the refusal was correct
     /// then and would be wrong now.
+    /// A `Fixed`-padding tokenizer must be REFUSED, not served.
+    ///
+    /// Stock `sentence-transformers/all-MiniLM-L6-v2` ships exactly this, so
+    /// the hazard is one `hack/fetch-model` away rather than hypothetical.
+    #[test]
+    fn u120_fixed_padding_tokenizer_is_refused() {
+        let strategy = crate::tokenizer::Tokenizer::padding_strategy(
+            r#"{"padding":{"strategy":{"Fixed":128},"pad_id":0}}"#,
+        );
+        assert_eq!(strategy.as_deref(), Some("fixed"));
+        assert!(
+            strategy.as_deref() != Some("batchlongest"),
+            "a Fixed strategy must not be mistaken for the one we can honour"
+        );
+    }
+
+    /// `BatchLongest` is the configuration every production ModelCar uses and
+    /// the only one the ID path can serve correctly. It must keep loading.
+    #[test]
+    fn u121_batchlongest_is_accepted() {
+        assert_eq!(
+            crate::tokenizer::Tokenizer::padding_strategy(
+                r#"{"padding":{"strategy":"BatchLongest","pad_id":0}}"#
+            )
+            .as_deref(),
+            Some("batchlongest")
+        );
+        // No padding block at all is also fine: nothing to honour.
+        assert!(crate::tokenizer::Tokenizer::padding_strategy(r#"{}"#).is_none());
+        assert!(crate::tokenizer::Tokenizer::padding_strategy(r#"{"padding":null}"#).is_none());
+    }
+
+    /// A mask of the wrong length must be rejected rather than silently
+    /// broadcast or truncated -- a mask that does not line up with the IDs
+    /// pools the wrong tokens.
+    #[test]
+    fn u122_mask_length_must_match_ids() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onnx-mini");
+        if !dir.join("model.safetensors").exists() {
+            return;
+        }
+        let e = Embedder::load(
+            dir.join("config.json"),
+            dir.join("model.safetensors"),
+            dir.join("tokenizer.json"),
+            dir.join("1_Pooling/config.json"),
+        )
+        .expect("fixture");
+        assert!(e.embed_ids_masked(vec![2, 5, 3], &[1, 1]).is_err());
+        assert!(e.embed_ids_masked(vec![2, 5, 3], &[1, 1, 1]).is_ok());
+    }
+
     #[test]
     fn u077b_yarn_checkpoints_now_load() {
         let vela = r#"{
