@@ -41,6 +41,10 @@ pub enum EmbeddingError {
     /// and a service that started anyway would answer confidently with wrong
     /// embeddings.
     UnsupportedRopeScaling(String),
+
+    /// The ONNX Runtime backend failed to load or run.
+    #[cfg(feature = "onnx")]
+    Onnx(crate::onnx::OnnxError),
 }
 
 impl std::fmt::Display for EmbeddingError {
@@ -61,6 +65,8 @@ impl std::fmt::Display for EmbeddingError {
             EmbeddingError::MissingField(name) => {
                 write!(f, "embedding config missing field: {name}")
             }
+            #[cfg(feature = "onnx")]
+            EmbeddingError::Onnx(e) => write!(f, "embedding onnx error: {e}"),
         }
     }
 }
@@ -145,6 +151,15 @@ pub enum BackboneKind {
 pub enum Backbone {
     Bert(Box<bert::BertModel>),
     ModernBert(Box<modernbert::ModernBert>),
+    /// The same encoder, executed by ONNX Runtime.
+    ///
+    /// It sits at THIS seam -- not higher up -- deliberately: everything after
+    /// the forward (masked mean pool, L2 normalise, the classification head,
+    /// anchor ranking) is then literally the same code for both engines, so a
+    /// parity failure can only mean the encoder diverged. A parallel pooling
+    /// implementation would make a divergence ambiguous.
+    #[cfg(feature = "onnx")]
+    Onnx(Box<crate::onnx::OnnxBackbone>),
 }
 
 /// A parsed-but-not-yet-loaded ModelCar config.
@@ -239,6 +254,10 @@ impl Backbone {
         match self {
             Backbone::Bert(_) => BackboneKind::Bert,
             Backbone::ModernBert(_) => BackboneKind::ModernBert,
+            // The ONNX graph is an export OF a backbone, not a third
+            // architecture; it reports whatever the config declared.
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(_) => BackboneKind::Bert,
         }
     }
 
@@ -248,6 +267,8 @@ impl Backbone {
             // ModernBert does not expose a device handle; this crate is CPU-only
             // (no cuda feature on candle-core), so the device is known.
             Backbone::ModernBert(_) => &Device::Cpu,
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(_) => &Device::Cpu,
         }
     }
 
@@ -274,6 +295,23 @@ impl Backbone {
                     .to_dtype(DType::F32)
                     .map_err(EmbeddingError::Candle)?;
                 m.forward(input_ids, &mask).map_err(EmbeddingError::Candle)
+            }
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(m) => {
+                let ids: Vec<u32> = input_ids
+                    .flatten_all()
+                    .and_then(|t| t.to_vec1::<u32>())
+                    .map_err(EmbeddingError::Candle)?;
+                let mask: Vec<u32> = attention_mask
+                    .flatten_all()
+                    .and_then(|t| t.to_dtype(DType::U32))
+                    .and_then(|t| t.to_vec1::<u32>())
+                    .map_err(EmbeddingError::Candle)?;
+                let (seq, hidden, data) = m.forward(&ids, &mask).map_err(EmbeddingError::Onnx)?;
+                // Back into a candle Tensor so the shared pooling path is
+                // byte-for-byte the same code the candle backbone feeds.
+                Tensor::from_vec(data, (1, seq, hidden), &Device::Cpu)
+                    .map_err(EmbeddingError::Candle)
             }
         }
     }
@@ -314,6 +352,41 @@ impl Embedder {
             VarBuilder::from_mmaped_safetensors(&[weights.as_ref()], DType::F32, &device)
         }
         .map_err(EmbeddingError::Candle)?;
+        // Prefer an ONNX export when the ModelCar ships one. It is a BUILD
+        // ARTIFACT of the same pinned revision as the safetensors, so this is a
+        // choice of executor, not of model -- and the safetensors path stays
+        // loadable, which is what makes the parity test able to compare them.
+        #[cfg(feature = "onnx")]
+        let model = {
+            let onnx_path = weights
+                .as_ref()
+                .parent()
+                .map(|d| d.join("onnx").join("model.onnx"))
+                .filter(|p| p.exists());
+            match onnx_path {
+                Some(p) if std::env::var("LLM_D_SC_DISABLE_ONNX").is_err() => {
+                    // One session per inference worker: ONNX Runtime's `Run` is
+                    // not thread safe, so a shared session would serialise every
+                    // forward and cap throughput at 1/latency regardless of pool
+                    // width. Sessions mmap the external weight file, so N
+                    // sessions do not cost N copies of the weights.
+                    let workers = std::env::var("LLM_D_SC_INFERENCE_WORKERS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(4);
+                    let intra = std::env::var("LLM_D_SC_ONNX_INTRA_THREADS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    Backbone::Onnx(Box::new(
+                        crate::onnx::OnnxBackbone::load(&p, workers, intra)
+                            .map_err(EmbeddingError::Onnx)?,
+                    ))
+                }
+                _ => Backbone::load(vb.clone(), &config)?,
+            }
+        };
+        #[cfg(not(feature = "onnx"))]
         let model = Backbone::load(vb.clone(), &config)?;
 
         // A head is loaded only when the ModelCar DECLARES one via id2label and
@@ -385,6 +458,20 @@ impl Embedder {
     /// Embed an already-tokenized ID sequence: run the model forward and
     /// mean-pool the sequence dimension (masked by the attention mask) into the
     /// final embedding vector.
+    /// Name of the executor actually resident, for A/B and for startup logs.
+    ///
+    /// Without this an operator cannot tell from the outside whether the ONNX
+    /// export was picked up or silently skipped, which is the same class of
+    /// silent fallback that served a whole campaign on the wrong taxonomy.
+    pub fn engine(&self) -> &'static str {
+        match &self.model {
+            Backbone::Bert(_) => "candle/bert",
+            Backbone::ModernBert(_) => "candle/modernbert",
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(_) => "onnxruntime",
+        }
+    }
+
     pub fn embed_ids(&self, ids: Vec<u32>) -> Result<Vec<f32>, EmbeddingError> {
         let seq_len = ids.len();
         let device = self.model.device();

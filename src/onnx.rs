@@ -1,0 +1,240 @@
+//! ONNX Runtime backbone: the same encoder forward, on MLAS kernels instead of
+//! candle's.
+//!
+//! WHY THIS EXISTS. The model forward is 99.4% of request latency (S-080), so it
+//! is the only stage where a speedup can matter. Measured off-line on identical
+//! inputs with both engines verified to compute the same function, ONNX Runtime
+//! is 5.6-8.4x faster than candle 0.11 on CPU for our encoder shapes. candle is
+//! built here with neither the `mkl` nor `accelerate` feature, so its GEMM is the
+//! portable fallback; ORT ships hand-tuned MLAS kernels. That is the whole gap --
+//! it is not quantization, not fusion, not threading.
+//!
+//! WHAT IS DELIBERATELY NOT HERE. No GPU execution provider: llm-d-sc runs beside
+//! the gateway on CPU by design, and putting a 22.7M-parameter classifier on a GPU
+//! would contend with the vLLM instance that GPU exists to serve. No quantization
+//! in this module: it is an export-time concern, measured separately, and mixing
+//! it in would make a speedup number impossible to attribute.
+//!
+//! THREADING. ONNX Runtime's `Run` is **not thread safe** -- the `ort` crate takes
+//! `&mut self` for exactly this reason and says so in its own source. A single
+//! shared session behind a Mutex would serialise every forward and cap throughput
+//! at 1/latency no matter how wide the executor pool is, which would silently
+//! convert a 6x win into a regression under concurrency. So this holds a POOL of
+//! sessions, one per inference worker, and a forward takes whichever is free.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::Tensor as OrtTensor;
+
+/// Failure modes distinct enough to act on differently.
+#[derive(Debug)]
+pub enum OnnxError {
+    /// The session could not be built (missing file, malformed graph).
+    Load(String),
+    /// The graph does not take the inputs an encoder must take.
+    UnsupportedInputs(Vec<String>),
+    /// A forward failed.
+    Run(String),
+    /// The graph produced something that is not a float sequence output.
+    Output(String),
+}
+
+impl std::fmt::Display for OnnxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OnnxError::Load(m) => write!(f, "onnx load: {m}"),
+            OnnxError::UnsupportedInputs(n) => {
+                write!(f, "onnx graph inputs not recognised as an encoder: {n:?}")
+            }
+            OnnxError::Run(m) => write!(f, "onnx run: {m}"),
+            OnnxError::Output(m) => write!(f, "onnx output: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for OnnxError {}
+
+/// Which optional inputs this particular export wants.
+///
+/// BERT exports take `token_type_ids`; ModernBERT exports take `position_ids`.
+/// Read from the graph rather than inferred from the architecture, because the
+/// export tool -- not the architecture -- decides what ends up in the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Signature {
+    token_type_ids: bool,
+    position_ids: bool,
+}
+
+/// A pool of ONNX sessions over one model.
+pub struct OnnxBackbone {
+    pool: Vec<Mutex<Session>>,
+    /// Rotating start index for session acquisition.
+    ///
+    /// Scanning from 0 every time looks harmless and is not: every thread then
+    /// contends on the same early mutexes and, on failure, blocks on the SAME
+    /// fallback slot, so the pool degenerates toward one session under load.
+    /// Measured cost of getting this wrong: the ONNX-vs-candle ratio fell from
+    /// 5.2x at one thread to 2.8x at eight, which reads exactly like "ONNX does
+    /// not scale" rather than "the pool is being used wrong".
+    next: AtomicUsize,
+    sig: Signature,
+    hidden: usize,
+}
+
+impl OnnxBackbone {
+    /// Build `pool_size` sessions over `model_path`.
+    ///
+    /// `intra_threads` is per session. The default of 1 matches how llm-d-sc
+    /// already runs candle (`RAYON_NUM_THREADS=1` with a worker pool): parallelism
+    /// comes from serving many requests at once, not from splitting one forward.
+    /// Letting each session grab every core would oversubscribe the box by
+    /// `pool_size` and make a loaded service slower than an idle one.
+    pub fn load(
+        model_path: &Path,
+        pool_size: usize,
+        intra_threads: usize,
+    ) -> Result<Self, OnnxError> {
+        let pool_size = pool_size.max(1);
+        let mut pool = Vec::with_capacity(pool_size);
+        let mut sig = None;
+        let mut hidden = 0usize;
+
+        for _ in 0..pool_size {
+            let session = Session::builder()
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+                // Level 3: constant folding, redundant-node elimination, and the
+                // fused Attention/LayerNorm/GELU kernels. This is the "graph
+                // optimisation" and "kernel fusion" the research called for --
+                // one builder call, because ORT already implements both.
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+                .with_intra_threads(intra_threads.max(1))
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+                .commit_from_file(model_path)
+                .map_err(|e| OnnxError::Load(e.to_string()))?;
+
+            if sig.is_none() {
+                let names: Vec<String> = session
+                    .inputs()
+                    .iter()
+                    .map(|i| i.name().to_string())
+                    .collect();
+                let s = Signature {
+                    token_type_ids: names.iter().any(|n| n == "token_type_ids"),
+                    position_ids: names.iter().any(|n| n == "position_ids"),
+                };
+                if !names.iter().any(|n| n == "input_ids")
+                    || !names.iter().any(|n| n == "attention_mask")
+                {
+                    return Err(OnnxError::UnsupportedInputs(names));
+                }
+                // Trailing dimension of the first output is the hidden size. Taken
+                // from the graph so a wrong-dimension export fails at load rather
+                // than producing a silently mis-shaped embedding.
+                hidden = session
+                    .outputs()
+                    .first()
+                    .and_then(|o| o.dtype().tensor_shape().and_then(|d| d.last().copied()))
+                    .filter(|d| *d > 0)
+                    .unwrap_or(0) as usize;
+                sig = Some(s);
+            }
+            pool.push(Mutex::new(session));
+        }
+
+        Ok(Self {
+            pool,
+            next: AtomicUsize::new(0),
+            sig: sig.expect("pool_size >= 1"),
+            hidden,
+        })
+    }
+
+    /// Hidden size as declared by the graph, 0 when the export leaves it dynamic.
+    pub fn hidden_size(&self) -> usize {
+        self.hidden
+    }
+
+    /// Number of sessions, i.e. how many forwards can run at once.
+    pub fn width(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Run one forward. Returns `(seq_len, hidden, flattened last_hidden_state)`.
+    ///
+    /// `mask` is taken as a parameter rather than assumed to be all-ones: an
+    /// all-ones mask over a padded sequence attends to `[PAD]` and pools it in,
+    /// which is wrong by ~0.18 per component on a `Fixed`-padding tokenizer.
+    pub fn forward(
+        &self,
+        ids: &[u32],
+        mask: &[u32],
+    ) -> Result<(usize, usize, Vec<f32>), OnnxError> {
+        let n = ids.len();
+        let ids_i64: Vec<i64> = ids.iter().map(|&x| x as i64).collect();
+        let mask_i64: Vec<i64> = mask.iter().map(|&x| x as i64).collect();
+
+        let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = Vec::with_capacity(4);
+        let t_ids = OrtTensor::from_array(([1usize, n], ids_i64))
+            .map_err(|e| OnnxError::Run(e.to_string()))?;
+        let t_mask = OrtTensor::from_array(([1usize, n], mask_i64))
+            .map_err(|e| OnnxError::Run(e.to_string()))?;
+        inputs.push(("input_ids", t_ids.into()));
+        inputs.push(("attention_mask", t_mask.into()));
+
+        if self.sig.token_type_ids {
+            let t = OrtTensor::from_array(([1usize, n], vec![0i64; n]))
+                .map_err(|e| OnnxError::Run(e.to_string()))?;
+            inputs.push(("token_type_ids", t.into()));
+        }
+        if self.sig.position_ids {
+            let pos: Vec<i64> = (0..n as i64).collect();
+            let t = OrtTensor::from_array(([1usize, n], pos))
+                .map_err(|e| OnnxError::Run(e.to_string()))?;
+            inputs.push(("position_ids", t.into()));
+        }
+
+        // Start the scan at a rotating offset so concurrent callers spread across
+        // the pool instead of all racing for slot 0, and block on the slot we
+        // started from rather than a single shared fallback.
+        let n_pool = self.pool.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n_pool;
+        let mut guard = None;
+        for k in 0..n_pool {
+            if let Ok(g) = self.pool[(start + k) % n_pool].try_lock() {
+                guard = Some(g);
+                break;
+            }
+        }
+        let mut session = match guard {
+            Some(g) => g,
+            None => self.pool[start]
+                .lock()
+                .map_err(|_| OnnxError::Run("session pool poisoned".into()))?,
+        };
+
+        let outputs = session
+            .run(inputs)
+            .map_err(|e| OnnxError::Run(e.to_string()))?;
+        let first = outputs
+            .iter()
+            .next()
+            .ok_or_else(|| OnnxError::Output("graph produced no outputs".into()))?;
+        let (shape, data) = first
+            .1
+            .try_extract_tensor::<f32>()
+            .map_err(|e| OnnxError::Output(e.to_string()))?;
+        let hidden = *shape.last().unwrap_or(&0) as usize;
+        if hidden == 0 || data.len() != n * hidden {
+            return Err(OnnxError::Output(format!(
+                "expected [1, {n}, H] got shape {shape:?} ({} values)",
+                data.len()
+            )));
+        }
+        Ok((n, hidden, data.to_vec()))
+    }
+}

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Export a ModelCar's encoder to ONNX, next to the safetensors it came from.
+#
+# The ONNX file is a BUILD ARTIFACT, not a second source of truth: it is derived
+# from the same pinned revision as model.safetensors, and `tests/onnx_parity.rs`
+# refuses to let it serve unless it reproduces the candle path. Ship both, or
+# ship neither.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+MODEL_DIR="${1:?usage: hack/export-onnx <model-dir> [--int8]}"
+INT8="${2:-}"
+PY="${PYTHON:-python3}"
+
+"$PY" - "$MODEL_DIR" "$INT8" <<'PY'
+import sys, pathlib, json
+model_dir = pathlib.Path(sys.argv[1]).resolve()
+int8 = sys.argv[2] == "--int8"
+
+import torch
+from transformers import AutoModel, AutoTokenizer
+
+out = model_dir / "onnx"
+out.mkdir(exist_ok=True)
+target = out / ("model_int8.onnx" if int8 else "model.onnx")
+
+model = AutoModel.from_pretrained(str(model_dir)).eval()
+tok = AutoTokenizer.from_pretrained(str(model_dir))
+enc = tok("warmup text for tracing", return_tensors="pt")
+
+# Export the ENCODER only (last_hidden_state). Pooling, normalisation and anchor
+# ranking stay in Rust so both backends share one implementation of them -- a
+# divergence there would be indistinguishable from an encoder divergence.
+names = [n for n in ("input_ids", "attention_mask", "token_type_ids") if n in enc]
+args = tuple(enc[n] for n in names)
+dynamic = {n: {0: "batch", 1: "seq"} for n in names}
+dynamic["last_hidden_state"] = {0: "batch", 1: "seq"}
+
+torch.onnx.export(
+    model, args, str(target),
+    input_names=names, output_names=["last_hidden_state"],
+    dynamic_axes=dynamic, opset_version=17, do_constant_folding=True,
+)
+print(f"exported {target} ({target.stat().st_size/1e6:.1f} MB) inputs={names}")
+
+if int8:
+    # Dynamic INT8: weights quantised offline, activations at run time. Chosen
+    # over static because it needs no calibration set -- and because the point is
+    # to MEASURE whether quantisation helps at 22.7M parameters, where the model
+    # is compute-bound rather than bandwidth-bound and the published 2-5x LLM
+    # figures have no reason to transfer.
+    from onnxruntime.quantization import quantize_dynamic, QuantType
+    tmp = target.with_suffix(".fp32.onnx")
+    target.rename(tmp)
+    quantize_dynamic(str(tmp), str(target), weight_type=QuantType.QInt8)
+    tmp.unlink()
+    print(f"quantised to INT8 ({target.stat().st_size/1e6:.1f} MB)")
+PY
