@@ -326,6 +326,25 @@ weights themselves, and it is irreducible with the knobs available. The usable
 lever is INT8, which cuts resident memory 35% (744 -> 486 MB) as well as being
 faster -- so INT8 is the answer to the memory item as well as the speed one.
 
+### Fixed: sessions are now built on first use
+
+The pool created all N sessions at load, so a replica sized for peak paid for
+peak whether or not it was busy. They are now materialised on demand (one is
+still built eagerly, so a bad graph or a missing library fails at LOAD rather
+than on whichever request happens to land on slot 7):
+
+| pool declared | sessions used | RSS |
+|---:|---:|---:|
+| 16 | 1 | **77 MB** |
+| 16 | 4 | 255 MB |
+| 16 | 16 | 745 MB |
+
+A 16-worker replica below peak now costs **77 MB instead of 745 MB** -- 9.7x
+less -- with peak unchanged. Against a 1Gi request that is the difference
+between comfortable and marginal, and it is the honest version of the research's
+"memory" item: there is nothing to offload on an 87 MB model, but there was a
+670 MB idle footprint created by the pool, and that was worth removing.
+
 ## Distillation: upside measured, and INT8 already has it
 
 Distillation means training a new model, which is not a runtime change -- but

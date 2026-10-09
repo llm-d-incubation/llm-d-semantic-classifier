@@ -52,6 +52,26 @@ fn main() {
         "pool", "RSS MB", "delta MB", "MB per session"
     );
 
+    // ONE backbone with a 16-wide pool, exercising K slots. This is the shape
+    // a real replica has: capacity declared for peak, usually below it.
+    let base0 = rss_mb();
+    let be =
+        llm_d_sc::onnx::OnnxBackbone::load_tuned(&model, 16, 1, llm_d_sc::onnx::Tuning::default())
+            .expect("pool16");
+    println!("\n  pool declared 16, sessions actually used:");
+    for &used in &[1usize, 4, 16] {
+        // Round-robin acquisition means `used` distinct slots get built.
+        for _ in 0..used {
+            let _ = be.forward(&[2, 5, 6, 3], &[1, 1, 1, 1]).expect("forward");
+        }
+        println!(
+            "    {used:>2} used -> RSS {:>5.0} MB (delta {:>4.0})",
+            rss_mb(),
+            rss_mb() - base0
+        );
+    }
+    drop(be);
+
     let base = rss_mb();
     let mut prev = base;
     let mut held = Vec::new();

@@ -138,9 +138,92 @@ impl Tuning {
     }
 }
 
+/// What a lazily-created session needs to exist.
+struct SessionSpec {
+    path: std::path::PathBuf,
+    intra_threads: usize,
+    tuning: Tuning,
+}
+
+impl SessionSpec {
+    /// Build one session with the measured-best options.
+    ///
+    /// All the knobs live here so a lazily-created session is configured
+    /// identically to the eager one -- a pool whose members differ would make
+    /// throughput depend on which slot a request landed in.
+    fn build(&self) -> Result<Session, OnnxError> {
+        let t = self.tuning;
+        let b = Session::builder()
+            .map_err(|e| OnnxError::Load(e.to_string()))?
+            // Level 3: constant folding, redundant-node elimination, and the
+            // fused Attention/LayerNorm/GELU kernels -- the research's "graph
+            // optimisation" and "kernel fusion" in one builder call.
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(|e| OnnxError::Load(e.to_string()))?
+            .with_intra_threads(self.intra_threads)
+            .map_err(|e| OnnxError::Load(e.to_string()))?
+            // One inter-op thread: a single-batch encoder graph has no
+            // independent branches, and the default pool is per SESSION, so
+            // one per worker means pool_size redundant pools. Worth +21%.
+            .with_inter_threads(1)
+            .map_err(|e| OnnxError::Load(e.to_string()))?;
+        let b = if t.spinning {
+            b
+        } else {
+            b.with_intra_op_spinning(false)
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+                .with_inter_op_spinning(false)
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        };
+        let b = if t.env_allocators {
+            b.with_env_allocators()
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        let b = if t.flush_denormals {
+            b.with_flush_to_zero()
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        let b = if t.prepacking {
+            b
+        } else {
+            b.with_prepacking(false)
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        };
+        let b = if t.approx_gelu {
+            b.with_approximate_gelu()
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        #[cfg(feature = "onnx-coreml")]
+        let b = if t.accelerator {
+            b.with_execution_providers([ort::ep::CoreML::default().build()])
+                .map_err(|e| OnnxError::Load(e.to_string()))?
+        } else {
+            b
+        };
+        let mut b = b;
+        b.commit_from_file(&self.path)
+            .map_err(|e| OnnxError::Load(e.to_string()))
+    }
+}
+
 /// A pool of ONNX sessions over one model.
 pub struct OnnxBackbone {
-    pool: Vec<Mutex<Session>>,
+    /// Sessions, materialised on demand.
+    ///
+    /// Creating all N up front costs 744 MB at 16 workers for a 91 MB graph
+    /// (measured; see docs/benchmarks/onnx-ab.md) -- capacity a replica pays for
+    /// whether or not it is busy. A service sized for peak but usually below it
+    /// was holding ~670 MB of idle sessions. They are built on first use and
+    /// kept, so steady-state peak is unchanged and only the idle case improves.
+    pool: Vec<Mutex<Option<Session>>>,
+    /// Everything needed to build a session later.
+    spec: SessionSpec,
     quantised: bool,
     /// Rotating start index for session acquisition.
     ///
@@ -179,132 +262,48 @@ impl OnnxBackbone {
         tuning: Tuning,
     ) -> Result<Self, OnnxError> {
         let pool_size = pool_size.max(1);
+        let spec = SessionSpec {
+            path: model_path.to_path_buf(),
+            intra_threads: intra_threads.max(1),
+            tuning,
+        };
+        // Build ONE eagerly: a bad graph or a missing library must fail at
+        // load, not on the first request that happens to land on slot 7.
+        let first = spec.build()?;
+        let names: Vec<String> = first
+            .inputs()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect();
+        if !names.iter().any(|n| n == "input_ids") || !names.iter().any(|n| n == "attention_mask") {
+            return Err(OnnxError::UnsupportedInputs(names));
+        }
+        let sig = Signature {
+            token_type_ids: names.iter().any(|n| n == "token_type_ids"),
+            position_ids: names.iter().any(|n| n == "position_ids"),
+        };
+        let hidden = first
+            .outputs()
+            .first()
+            .and_then(|o| o.dtype().tensor_shape().and_then(|d| d.last().copied()))
+            .filter(|d| *d > 0)
+            .unwrap_or(0) as usize;
+
         let mut pool = Vec::with_capacity(pool_size);
-        let mut sig = None;
-        let mut hidden = 0usize;
-
-        for _ in 0..pool_size {
-            let builder = Session::builder()
-                .map_err(|e| OnnxError::Load(e.to_string()))?
-                // Level 3: constant folding, redundant-node elimination, and the
-                // fused Attention/LayerNorm/GELU kernels. This is the "graph
-                // optimisation" and "kernel fusion" the research called for --
-                // one builder call, because ORT already implements both.
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| OnnxError::Load(e.to_string()))?
-                .with_intra_threads(intra_threads.max(1))
-                .map_err(|e| OnnxError::Load(e.to_string()))?
-                // One inter-op thread: a single-batch encoder graph has no
-                // independent branches worth running in parallel, and the default
-                // pool is per SESSION -- with one session per worker that is
-                // pool_size redundant thread pools.
-                .with_inter_threads(1)
-                .map_err(|e| OnnxError::Load(e.to_string()))?;
-
-            let builder = if tuning.spinning {
-                builder
-            } else {
-                // THE pool-scaling knob. ORT's thread pools SPIN while waiting for
-                // work. One spinning pool is a good trade; `pool_size` of them on
-                // a box whose cores are already all busy serving requests is not --
-                // the spinners compete with the forwards they are waiting for.
-                builder
-                    .with_intra_op_spinning(false)
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-                    .with_inter_op_spinning(false)
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            };
-            let builder = if tuning.env_allocators {
-                // Share one arena across the pool instead of giving every session
-                // its own: N sessions otherwise means N arenas competing for the
-                // same memory bandwidth.
-                builder
-                    .with_env_allocators()
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            } else {
-                builder
-            };
-            let builder = if tuning.flush_denormals {
-                // Denormals-as-zero. Free on CPU GEMM and removes a cliff where a
-                // single tiny activation costs hundreds of cycles.
-                builder
-                    .with_flush_to_zero()
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            } else {
-                builder
-            };
-            let builder = if tuning.prepacking {
-                builder
-            } else {
-                builder
-                    .with_prepacking(false)
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            };
-            let builder = if tuning.approx_gelu {
-                // Cheaper tanh GELU. CHANGES NUMERICS, so it only ships if the
-                // parity gate still passes -- which is exactly what the gate is
-                // for.
-                builder
-                    .with_approximate_gelu()
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            } else {
-                builder
-            };
-
-            // Hardware EP, when compiled in AND asked for. Registered BEFORE
-            // commit so ORT can partition the graph; ops the EP cannot take stay
-            // on CPU, which is why this is an accelerator rather than a switch.
-            #[cfg(feature = "onnx-coreml")]
-            let builder = if tuning.accelerator {
-                builder
-                    .with_execution_providers([ort::ep::CoreML::default().build()])
-                    .map_err(|e| OnnxError::Load(e.to_string()))?
-            } else {
-                builder
-            };
-
-            let mut builder = builder;
-            let session = builder
-                .commit_from_file(model_path)
-                .map_err(|e| OnnxError::Load(e.to_string()))?;
-
-            if sig.is_none() {
-                let names: Vec<String> = session
-                    .inputs()
-                    .iter()
-                    .map(|i| i.name().to_string())
-                    .collect();
-                let s = Signature {
-                    token_type_ids: names.iter().any(|n| n == "token_type_ids"),
-                    position_ids: names.iter().any(|n| n == "position_ids"),
-                };
-                if !names.iter().any(|n| n == "input_ids")
-                    || !names.iter().any(|n| n == "attention_mask")
-                {
-                    return Err(OnnxError::UnsupportedInputs(names));
-                }
-                // Trailing dimension of the first output is the hidden size. Taken
-                // from the graph so a wrong-dimension export fails at load rather
-                // than producing a silently mis-shaped embedding.
-                hidden = session
-                    .outputs()
-                    .first()
-                    .and_then(|o| o.dtype().tensor_shape().and_then(|d| d.last().copied()))
-                    .filter(|d| *d > 0)
-                    .unwrap_or(0) as usize;
-                sig = Some(s);
-            }
-            pool.push(Mutex::new(session));
+        pool.push(Mutex::new(Some(first)));
+        for _ in 1..pool_size {
+            pool.push(Mutex::new(None));
         }
 
         Ok(Self {
             pool,
+            spec,
             quantised: model_path
                 .file_name()
                 .and_then(|f| f.to_str())
                 .is_some_and(|f| f.contains("int8")),
             next: AtomicUsize::new(0),
-            sig: sig.expect("pool_size >= 1"),
+            sig,
             hidden,
         })
     }
@@ -393,12 +392,21 @@ impl OnnxBackbone {
                 break;
             }
         }
-        let mut session = match guard {
+        let mut slot = match guard {
             Some(g) => g,
             None => self.pool[start]
                 .lock()
                 .map_err(|_| OnnxError::Run("session pool poisoned".into()))?,
         };
+        // Materialise on first use. The cost lands on one request rather than
+        // on every replica's startup footprint, and only for workers that are
+        // actually reached.
+        if slot.is_none() {
+            *slot = Some(self.spec.build()?);
+        }
+        let session = slot
+            .as_mut()
+            .ok_or_else(|| OnnxError::Run("session slot empty after build".into()))?;
         let outputs = session
             .run(inputs)
             .map_err(|e| OnnxError::Run(e.to_string()))?;
@@ -465,12 +473,21 @@ impl OnnxBackbone {
                 break;
             }
         }
-        let mut session = match guard {
+        let mut slot = match guard {
             Some(g) => g,
             None => self.pool[start]
                 .lock()
                 .map_err(|_| OnnxError::Run("session pool poisoned".into()))?,
         };
+        // Materialise on first use. The cost lands on one request rather than
+        // on every replica's startup footprint, and only for workers that are
+        // actually reached.
+        if slot.is_none() {
+            *slot = Some(self.spec.build()?);
+        }
+        let session = slot
+            .as_mut()
+            .ok_or_else(|| OnnxError::Run("session slot empty after build".into()))?;
 
         let outputs = session
             .run(inputs)
