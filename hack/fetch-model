@@ -17,6 +17,11 @@
 #   ./hack/fetch-model --classifier sensitivity   # other built-in taxonomies
 #   ./hack/fetch-model --list
 set -euo pipefail
+# --onnx: also produce the ONNX export, so the fetched ModelCar can serve on the
+# ONNX backend. Off by default because the export needs torch, which the fetch
+# path otherwise does not; without it llm-d-sc loads the safetensors as before.
+WANT_ONNX=0
+for a in "$@"; do [ "$a" = "--onnx" ] && WANT_ONNX=1; done
 cd "$(dirname "$0")/.."
 
 CLASSIFIER="complexity"
@@ -99,3 +104,8 @@ for f in "${FILES[@]}"; do
   [ -s "$TARGET/$f" ] || { echo "[fetch-model] FAIL: $TARGET/$f missing or zero-size" >&2; exit 1; }
 done
 echo "[fetch-model] OK: $CLASSIFIER ($REPO@${REV:0:12}) present in $TARGET"
+
+if [ "$WANT_ONNX" = "1" ]; then
+  echo "[fetch-model] exporting ONNX for $TARGET"
+  "$(dirname "$0")/export-onnx" "$TARGET"
+fi
