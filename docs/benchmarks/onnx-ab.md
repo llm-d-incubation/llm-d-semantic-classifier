@@ -544,9 +544,24 @@ Neither reaches significance, but compare it to INT8 on the same tests:
 | **INT8** | **2.02x** | **-1.17 pts** | **0.125** | **7** | one build flag |
 | distillation | 1.99x | -2.81 pts | 0.0652 | 36 | training run + a new checkpoint to train, version, pin and re-validate per signal |
 
-**Identical speed. Distillation perturbs 5x more predictions, sits closer to
-significance, and costs a training pipeline and a second checkpoint per
-classifier.** INT8 gets the same 2x from a build flag on weights we already
+### The student is a real, deployable ModelCar
+
+`hack/distill-student.py` emits a complete ModelCar -- `config.json`,
+`model.safetensors`, `tokenizer.json`, `modules.json`, `anchors.json`,
+`1_Pooling/` -- so distillation is an AVAILABLE path, not a one-off experiment.
+Verified end to end through llm-d-sc on both backends:
+
+| | rows/s | parity |
+|---|---:|---:|
+| distilled student, candle | 99.1 | — |
+| distilled student, ONNX | **500.8** | 1.835e-7 |
+
+It loads, it serves, the two engines agree. 500.8 /s against the teacher's
+~247 /s on the same box is the 2.0x the layer-truncation ceiling predicted.
+
+**It is simply not the one to deploy.** Identical speed to INT8, 5x more
+predictions perturbed, closer to significance, and it costs a training pipeline
+and a second checkpoint per classifier. INT8 gets the same 2x from a build flag on weights we already
 ship. That is now a measured reason to decline distillation, not an
 architectural opinion. (MiniLM-L6 is also itself a distilled model at 22.7M --
 smaller than the DistilBERT the reports propose as the win.)
