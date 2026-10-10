@@ -296,7 +296,25 @@ BUILD them). TensorRT registers before CUDA when both are enabled: TensorRT
 falls back to CUDA for subgraphs it cannot compile, so the reverse order would
 let CUDA claim the graph first and TensorRT never run.
 
-They are **not measured**, for a concrete reason rather than a judgement:
+One thing about them WAS executed, and it found a bug. Requesting CUDA against
+a CPU-only onnxruntime **silently ran the whole model on CPU** -- measured at
+exactly the CPU figure (247.3 /s) while `engine()` still reported
+`onnxruntime`. `ort` defaults `ExecutionProviderDispatch::error_on_failure` to
+**false**, so registration "succeeds", logs a warning nobody reads, and serves.
+An operator would have believed they were on an accelerator and planned capacity
+on it.
+
+Fixed by making every EP registration fatal. The same request now says:
+
+    llm-d-sc: ONNX export unusable (CUDA execution provider is not enabled in
+    this build.); falling back to candle
+    engine: candle/bert
+
+-- an explicit refusal, a visible fallback, and an honest `engine()`. Locked in
+by `requesting_an_absent_execution_provider_fails_loudly`.
+
+They are otherwise **not measured**, for a concrete reason rather than a
+judgement:
 
     $ oc get clusterqueue default -o ...
     nvidia.com/gpu = quota: 0

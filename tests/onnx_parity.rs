@@ -308,3 +308,42 @@ fn eviction_never_takes_a_busy_session() {
     });
     assert!(be.forward(&ids, &mask).is_ok(), "pool survives sweeping");
 }
+
+/// Requesting an execution provider the runtime does not carry must FAIL,
+/// never silently run on CPU while reporting success.
+///
+/// `ort` defaults `error_on_failure` to false, so without an explicit opt-in
+/// this registration succeeds, logs a warning nobody reads, and serves the
+/// whole model on CPU at exactly CPU throughput (measured 247.3/s) while
+/// `engine()` still reports "onnxruntime". An operator would have believed
+/// they were on an accelerator and planned capacity on it.
+///
+/// Gated on `onnx-cuda` because triggering it needs an EP that is compiled in
+/// but absent from the runtime -- true for CUDA on any CPU-only onnxruntime,
+/// which is what CI and developer machines have.
+#[cfg(feature = "onnx-cuda")]
+#[test]
+fn requesting_an_absent_execution_provider_fails_loudly() {
+    if !ort_available() {
+        return;
+    }
+    let t = Tuning {
+        accelerator: true,
+        ..Tuning::default()
+    };
+    let r = OnnxBackbone::load_tuned(&fixture().join("onnx").join("model.onnx"), 1, 1, t);
+    match r {
+        Err(e) => {
+            let m = e.to_string();
+            assert!(
+                m.to_lowercase().contains("cuda") || m.to_lowercase().contains("provider"),
+                "the refusal must name the provider so it is actionable, got: {m}"
+            );
+        }
+        Ok(be) => panic!(
+            "loaded with a CUDA EP that this runtime does not have: the session \
+             is running on CPU while claiming otherwise ({} sessions live)",
+            be.live_sessions()
+        ),
+    }
+}

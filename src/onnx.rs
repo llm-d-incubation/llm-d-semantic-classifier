@@ -256,22 +256,27 @@ impl SessionSpec {
         // Each needs an onnxruntime BUILD carrying that EP -- the cargo
         // features here only enable the Rust-side registration, because `ort`
         // is load-dynamic and the provider itself comes from the library at
-        // run time. So enabling one and pointing ORT_DYLIB_PATH at a CPU-only
-        // build fails loudly at session creation rather than silently running
-        // on CPU while claiming otherwise.
+        // run time.
+        //
+        // `.error_on_failure()` is NOT decoration. ort defaults it to FALSE, so
+        // registering CUDA against a CPU-only runtime succeeds, logs a warning
+        // nobody reads, and runs the whole model on CPU -- measured at exactly
+        // the CPU throughput (247.3/s) while `engine()` still said
+        // "onnxruntime". An operator would have believed they were on GPU and
+        // planned capacity accordingly. Fail at session creation instead.
         #[cfg(feature = "onnx-tensorrt")]
         let b = if t.accelerator {
             // TensorRT first when both are present: it falls back to CUDA for
             // anything it cannot compile, so registering it second would mean
             // CUDA claimed the graph first and TensorRT never ran.
-            b.with_execution_providers([ort::ep::TensorRT::default().build()])
+            b.with_execution_providers([ort::ep::TensorRT::default().build().error_on_failure()])
                 .map_err(|e| OnnxError::Load(e.to_string()))?
         } else {
             b
         };
         #[cfg(all(feature = "onnx-cuda", not(feature = "onnx-tensorrt")))]
         let b = if t.accelerator {
-            b.with_execution_providers([ort::ep::CUDA::default().build()])
+            b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
                 .map_err(|e| OnnxError::Load(e.to_string()))?
         } else {
             b
@@ -282,7 +287,7 @@ impl SessionSpec {
             not(feature = "onnx-tensorrt")
         ))]
         let b = if t.accelerator {
-            b.with_execution_providers([ort::ep::CoreML::default().build()])
+            b.with_execution_providers([ort::ep::CoreML::default().build().error_on_failure()])
                 .map_err(|e| OnnxError::Load(e.to_string()))?
         } else {
             b
