@@ -101,6 +101,13 @@ pub struct Tuning {
     /// backend's headline number -- "we switched engine and got 1.9x" does not
     /// say how much of that was fusion.
     pub opt_level: u8,
+    /// Comma-separated ORT optimizers to disable, e.g. `"AttentionFusion"`.
+    ///
+    /// Lets ONE fusion be priced rather than the whole level. Graph level 3
+    /// bundles Attention, LayerNorm and GELU fusion together, so turning the
+    /// level down measures all three at once and cannot say what the
+    /// FlashAttention-equivalent is worth on its own.
+    pub disabled_optimizers: Option<&'static str>,
     /// Let ORT pre-pack weights into a GEMM-friendly layout.
     ///
     /// Pre-packing is per SESSION, so with one session per worker it is the
@@ -122,6 +129,7 @@ impl Default for Tuning {
             approx_gelu: false,
             prepacking: true,
             opt_level: 3,
+            disabled_optimizers: None,
         }
     }
 }
@@ -143,6 +151,10 @@ impl Tuning {
             flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
             approx_gelu: on("LLM_D_SC_ONNX_APPROX_GELU", d.approx_gelu),
             prepacking: on("LLM_D_SC_ONNX_PREPACK", d.prepacking),
+            disabled_optimizers: std::env::var("LLM_D_SC_ONNX_DISABLE_OPT")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| &*Box::leak(v.into_boxed_str())),
             opt_level: std::env::var("LLM_D_SC_ONNX_OPT_LEVEL")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -204,6 +216,12 @@ impl SessionSpec {
                 .map_err(|e| OnnxError::Load(e.to_string()))?
         } else {
             b
+        };
+        let b = match t.disabled_optimizers {
+            Some(list) => b
+                .with_disabled_optimizers(list)
+                .map_err(|e| OnnxError::Load(e.to_string()))?,
+            None => b,
         };
         let b = if t.prepacking {
             b

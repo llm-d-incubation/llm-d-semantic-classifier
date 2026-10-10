@@ -348,8 +348,34 @@ there are few ops and each is small, so there is almost no inter-op overhead to
 remove. The 3-5x figure comes from attention over thousands of tokens on a GPU;
 nothing about that regime exists here.
 
-Level 3 stays the default: it costs nothing and would start paying if a
-longer-context or larger model (Vela, 307M) were ever served.
+### Attention fusion isolated: not merely worthless, slightly counterproductive
+
+Level 3 bundles Attention, LayerNorm and GELU fusion, so turning the level down
+prices all three at once. `optimization.disable_specified_optimizers` prices one
+at a time, which is what the FlashAttention item actually asks about:
+
+| configuration (level 3 throughout) | rows/s | p50 |
+|---|---:|---:|
+| all fusions on (default) | 246.9 | 1.90 ms |
+| **AttentionFusion disabled** | **247.3** | 1.89 ms |
+| LayerNormFusion disabled | 245.8 | 1.89 ms |
+| Attention + LayerNorm + GELU all off | **253.0** | 1.83 ms |
+
+Attention fusion on its own is worth **nothing** (247.3 vs 246.9 is noise).
+Turning all three off is reproducibly **2.3% FASTER** -- three runs, fused
+247.2 / 247.5 / 247.3, unfused 253.5 / 252.9 / 252.9, variance +/-0.3 within
+each.
+
+So fusion is not merely a no-op on this model, it is a small net loss: the fused
+kernels carry setup cost tuned for larger shapes, and at hidden 384 over ~29
+tokens that cost is never amortised.
+
+**Level 3 nonetheless stays the default.** 2.3% is real but small, and it is a
+property of THIS model size; a longer-context or larger encoder (Vela, 307M) is
+exactly where fusion starts paying, and defaulting it off would optimise for the
+model we serve today while pessimising the one we might serve next. The knob is
+exposed (`LLM_D_SC_ONNX_DISABLE_OPT`) for a deployment that serves only small
+encoders and wants the 2.3%.
 
 ## Memory: the session pool DOES duplicate weights
 
