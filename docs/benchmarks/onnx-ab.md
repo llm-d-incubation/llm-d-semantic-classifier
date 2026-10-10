@@ -386,8 +386,42 @@ A 3-layer student -- the usual distillation target, half the depth -- would buy
 **1.98x**. INT8 already delivers **2.06x**, with no training run, no accuracy
 risk, and no second checkpoint to version and pin.
 
-So distillation's entire realistic upside is already captured, for free, by a
-build-time export flag. That is a measured reason to decline it rather than an
+### So one was trained, and the ceiling was right
+
+A 3-layer student was distilled from the 6-layer cost encoder: layers
+initialised from the teacher's 0/2/4, feature distillation on the pooled
+normalised embedding (1 - cosine, the metric the serving path actually
+compares), 12,000 training texts, 3 epochs, 49 seconds on MPS. Converged to
+0.095 mean 1-cos against the teacher.
+
+| | rows/s | speed | gold (427) | contested (168) |
+|---|---:|---:|---:|---:|
+| teacher, 6 layers | 238.8 | 1.00x | 52.69% | 34.52% |
+| **student, 3 layers** | **478.3** | **2.00x** | **49.88%** | **36.90%** |
+
+**The cheap ceiling estimate was right**: 1.98x predicted from truncation alone,
+2.00x measured after real training. Bounding a technique by what a shallower
+graph costs to RUN is a sound way to decide whether the training run is worth
+starting.
+
+McNemar exact, teacher vs student:
+
+| set | teacher only right | student only right | p |
+|---|---:|---:|---:|
+| gold | 24 | 12 | 0.0652 |
+| contested | 8 | 12 | 0.5034 |
+
+Neither reaches significance, but compare it to INT8 on the same tests:
+
+| | speed | gold delta | p (gold) | disagreements | cost to adopt |
+|---|---:|---:|---:|---:|---|
+| **INT8** | **2.02x** | **-1.17 pts** | **0.125** | **7** | one build flag |
+| distillation | 1.99x | -2.81 pts | 0.0652 | 36 | training run + a new checkpoint to train, version, pin and re-validate per signal |
+
+**Identical speed. Distillation perturbs 5x more predictions, sits closer to
+significance, and costs a training pipeline and a second checkpoint per
+classifier.** INT8 gets the same 2x from a build flag on weights we already
+ship. That is now a measured reason to decline distillation, not an
 architectural opinion. (MiniLM-L6 is also itself a distilled model at 22.7M --
 smaller than the DistilBERT the reports propose as the win.)
 
