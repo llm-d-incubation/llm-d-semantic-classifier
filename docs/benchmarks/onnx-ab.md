@@ -345,7 +345,32 @@ The one dial ORT exposes is per-session weight pre-packing. Turning it off:
 | prepacking off | 113.6 /s | 744 MB |
 
 **Saves nothing and costs 38%.** The duplication is not pre-packing; it is the
-weights themselves, and it is irreducible with the knobs available. The usable
+weights themselves.
+
+### Shared external initializers: tried, does not dedupe, and costs 3x
+
+ORT exposes `AddExternalInitializersFromMemory`, which looks like the answer:
+read `model.onnx.data` once and hand every session the same `'static` bytes.
+Implemented and measured at 16 sessions:
+
+| | RSS @16 |
+|---|---:|
+| per-session copies | 1,597 MB |
+| one shared buffer | 1,604 MB |
+
+**No deduplication** -- ORT copies initializers into each session's arena
+regardless of where they came from, so the shared buffer is simply resident
+*in addition*.
+
+Worse, reaching that API needs `ort`'s `api-18` feature, and enabling it
+**tripled per-session memory on its own**: 75 MB -> 254 MB for a single session,
+745 MB -> 1,597 MB at 16. Reverting the feature restored 77 / 255 / 746 MB
+exactly, twice, so it is the feature and not drift.
+
+**Reverted.** The experiment is recorded rather than kept, because the next
+person to look at that 744 MB will find the same API and think the same thing.
+The duplication is irreducible with the knobs ORT exposes; the levers that DO
+work are INT8 (-35%) and lazy session creation (-90% when below peak). The usable
 lever is INT8, which cuts resident memory 35% (744 -> 486 MB) as well as being
 faster -- so INT8 is the answer to the memory item as well as the speed one.
 
