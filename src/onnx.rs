@@ -93,6 +93,14 @@ pub struct Tuning {
     pub flush_denormals: bool,
     /// Use the tanh GELU approximation. Changes numerics.
     pub approx_gelu: bool,
+    /// Graph optimisation level, 0-3.
+    ///
+    /// The research's "kernel fusion / FlashAttention" item lives here: level 3
+    /// is where ORT fuses Attention, LayerNorm and GELU into single kernels.
+    /// Exposed so fusion can be PRICED on its own rather than folded into the
+    /// backend's headline number -- "we switched engine and got 1.9x" does not
+    /// say how much of that was fusion.
+    pub opt_level: u8,
     /// Let ORT pre-pack weights into a GEMM-friendly layout.
     ///
     /// Pre-packing is per SESSION, so with one session per worker it is the
@@ -113,6 +121,7 @@ impl Default for Tuning {
             flush_denormals: true,
             approx_gelu: false,
             prepacking: true,
+            opt_level: 3,
         }
     }
 }
@@ -134,6 +143,10 @@ impl Tuning {
             flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
             approx_gelu: on("LLM_D_SC_ONNX_APPROX_GELU", d.approx_gelu),
             prepacking: on("LLM_D_SC_ONNX_PREPACK", d.prepacking),
+            opt_level: std::env::var("LLM_D_SC_ONNX_OPT_LEVEL")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d.opt_level),
         }
     }
 }
@@ -158,7 +171,12 @@ impl SessionSpec {
             // Level 3: constant folding, redundant-node elimination, and the
             // fused Attention/LayerNorm/GELU kernels -- the research's "graph
             // optimisation" and "kernel fusion" in one builder call.
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(match t.opt_level {
+                0 => GraphOptimizationLevel::Disable,
+                1 => GraphOptimizationLevel::Level1,
+                2 => GraphOptimizationLevel::Level2,
+                _ => GraphOptimizationLevel::Level3,
+            })
             .map_err(|e| OnnxError::Load(e.to_string()))?
             .with_intra_threads(self.intra_threads)
             .map_err(|e| OnnxError::Load(e.to_string()))?

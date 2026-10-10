@@ -319,6 +319,38 @@ GPU was a DEPLOYMENT argument (the classifier shares a node with the vLLM
 instance a GPU exists to serve); that argument still holds, but it is no longer
 the only evidence.
 
+## Kernel fusion priced on its own: worth NOTHING here
+
+Both reports rate kernel fusion "High Impact (~3-5x faster attention)" and name
+FlashAttention. ORT implements the CPU equivalent at graph-optimisation level 3
+(fused Attention / LayerNorm / GELU), so it can be priced by turning the levels
+down -- which had never been done, because fusion was folded into the backend's
+headline number.
+
+| graph optimisation level | rows/s | p50 |
+|---|---:|---:|
+| 0 — Disable (no fusion at all) | 245.5 | 1.93 ms |
+| 1 — basic (constant folding) | 245.1 | 1.95 ms |
+| 2 — extended | 244.8 | 1.92 ms |
+| 3 — all (Attention/LN/GELU fused) | 245.8 | 1.89 ms |
+
+**A 0.4% spread across the whole range.** Fusion contributes essentially nothing.
+
+That matters for attribution: **the entire 1.93x comes from MLAS GEMM kernels,
+not from graph optimisation.** candle is built here without `mkl` or
+`accelerate`, so its matrix multiply is the portable fallback; ORT's is hand-
+tuned per instruction set. Everything else -- fusion, constant folding, operator
+elimination -- is noise on this model.
+
+The mechanism is size. Fusion wins by removing kernel-launch and memory-traffic
+overhead between many large ops. At 6 layers, hidden 384, median 29 tokens,
+there are few ops and each is small, so there is almost no inter-op overhead to
+remove. The 3-5x figure comes from attention over thousands of tokens on a GPU;
+nothing about that regime exists here.
+
+Level 3 stays the default: it costs nothing and would start paying if a
+longer-context or larger model (Vela, 307M) were ever served.
+
 ## Memory: the session pool DOES duplicate weights
 
 The research's "memory offload" item targets models larger than device memory,
