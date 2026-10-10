@@ -75,8 +75,10 @@ fn main() {
     // Does a replica that spiked give the memory BACK? Measured with the
     // previous pool already dropped, or its residency would be counted twice.
     let settle = rss_mb();
-    let mut t = llm_d_sc::onnx::Tuning::default();
-    t.idle_ttl_secs = Some(0);
+    let t = llm_d_sc::onnx::Tuning {
+        idle_ttl_secs: Some(0),
+        ..llm_d_sc::onnx::Tuning::default()
+    };
     let be2 = llm_d_sc::onnx::OnnxBackbone::load_tuned(&model, 16, 1, t).expect("pool16b");
     for _ in 0..32 {
         let _ = be2.forward(&[2, 5, 6, 3], &[1, 1, 1, 1]).expect("forward");

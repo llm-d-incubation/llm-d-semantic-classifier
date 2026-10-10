@@ -245,8 +245,11 @@ fn idle_sessions_are_evicted_but_one_stays_warm() {
     if !ort_available() {
         return;
     }
-    let mut t = Tuning::default();
-    t.idle_ttl_secs = Some(0); // evict anything not in use right now
+    // Evict anything not in use right now.
+    let t = Tuning {
+        idle_ttl_secs: Some(0),
+        ..Tuning::default()
+    };
     let be = OnnxBackbone::load_tuned(&fixture().join("onnx").join("model.onnx"), 4, 1, t)
         .expect("pool");
 
@@ -277,8 +280,10 @@ fn eviction_never_takes_a_busy_session() {
     if !ort_available() {
         return;
     }
-    let mut t = Tuning::default();
-    t.idle_ttl_secs = Some(0);
+    let t = Tuning {
+        idle_ttl_secs: Some(0),
+        ..Tuning::default()
+    };
     let be = OnnxBackbone::load_tuned(&fixture().join("onnx").join("model.onnx"), 4, 1, t)
         .expect("pool");
     let ids = vec![2u32, 5, 6, 3];
