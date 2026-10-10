@@ -234,3 +234,72 @@ fn embed_many_matches_embed_and_preserves_order() {
         );
     }
 }
+
+/// A pool that spiked must give the memory back.
+///
+/// Lazy creation only solved the cold case: without eviction a single burst to
+/// full width pins peak RSS for the life of the process, which for bursty
+/// traffic is the footprint eager creation had, just deferred.
+#[test]
+fn idle_sessions_are_evicted_but_one_stays_warm() {
+    if !ort_available() {
+        return;
+    }
+    let mut t = Tuning::default();
+    t.idle_ttl_secs = Some(0); // evict anything not in use right now
+    let be = OnnxBackbone::load_tuned(&fixture().join("onnx").join("model.onnx"), 4, 1, t)
+        .expect("pool");
+
+    // Drive all four slots live.
+    let ids = vec![2u32, 5, 6, 3];
+    let mask = vec![1u32; ids.len()];
+    for _ in 0..8 {
+        be.forward(&ids, &mask).expect("forward");
+    }
+    assert_eq!(be.live_sessions(), 4, "burst should materialise every slot");
+
+    let freed = be.evict_idle();
+    assert_eq!(freed, 3, "slots 1..3 should be freed");
+    assert_eq!(
+        be.live_sessions(),
+        1,
+        "slot 0 stays warm so the next request does not pay a session build"
+    );
+
+    // And the pool still works, rebuilding on demand.
+    let out = be.forward(&ids, &mask).expect("forward after eviction");
+    assert_eq!(out.0, ids.len());
+}
+
+/// Eviction must never steal a session out from under a running forward.
+#[test]
+fn eviction_never_takes_a_busy_session() {
+    if !ort_available() {
+        return;
+    }
+    let mut t = Tuning::default();
+    t.idle_ttl_secs = Some(0);
+    let be = OnnxBackbone::load_tuned(&fixture().join("onnx").join("model.onnx"), 4, 1, t)
+        .expect("pool");
+    let ids = vec![2u32, 5, 6, 3];
+    let mask = vec![1u32; ids.len()];
+
+    // Hammer the pool while sweeping concurrently. `evict_idle` uses try_lock,
+    // so a slot mid-forward is skipped rather than stolen; if that were wrong
+    // this would panic or deadlock rather than merely free fewer slots.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..50 {
+                    be.forward(&ids, &mask).expect("concurrent forward");
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..50 {
+                be.evict_idle();
+            }
+        });
+    });
+    assert!(be.forward(&ids, &mask).is_ok(), "pool survives sweeping");
+}

@@ -23,8 +23,9 @@
 //! sessions, one per inference worker, and a forward takes whichever is free.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
@@ -101,6 +102,14 @@ pub struct Tuning {
     /// backend's headline number -- "we switched engine and got 1.9x" does not
     /// say how much of that was fusion.
     pub opt_level: u8,
+    /// Drop a session that has gone unused for this many seconds.
+    ///
+    /// `None` keeps every session once built. The default (300s) is chosen to
+    /// be far longer than any plausible request gap under load, so eviction
+    /// only fires when a replica has genuinely quietened down -- rebuilding a
+    /// session costs ~40 ms, which is fine once after an idle period and would
+    /// not be fine on a hot path.
+    pub idle_ttl_secs: Option<u64>,
     /// Comma-separated ORT optimizers to disable, e.g. `"AttentionFusion"`.
     ///
     /// Lets ONE fusion be priced rather than the whole level. Graph level 3
@@ -130,6 +139,7 @@ impl Default for Tuning {
             prepacking: true,
             opt_level: 3,
             disabled_optimizers: None,
+            idle_ttl_secs: Some(300),
         }
     }
 }
@@ -151,6 +161,11 @@ impl Tuning {
             flush_denormals: on("LLM_D_SC_ONNX_FTZ", d.flush_denormals),
             approx_gelu: on("LLM_D_SC_ONNX_APPROX_GELU", d.approx_gelu),
             prepacking: on("LLM_D_SC_ONNX_PREPACK", d.prepacking),
+            idle_ttl_secs: match std::env::var("LLM_D_SC_ONNX_IDLE_TTL_SECS") {
+                Ok(v) if v == "0" => None,
+                Ok(v) => v.parse().ok().or(d.idle_ttl_secs),
+                Err(_) => d.idle_ttl_secs,
+            },
             disabled_optimizers: std::env::var("LLM_D_SC_ONNX_DISABLE_OPT")
                 .ok()
                 .filter(|v| !v.is_empty())
@@ -290,6 +305,17 @@ pub struct OnnxBackbone {
     pool: Vec<Mutex<Option<Session>>>,
     /// Everything needed to build a session later.
     spec: SessionSpec,
+    /// Last-use timestamp per slot, as seconds since `origin`.
+    ///
+    /// Lazy creation solved the cold half of the problem: a replica sized for
+    /// peak no longer PAYS for peak until it reaches it. This is the warm half.
+    /// Without it a single burst to 16 workers pins 745 MB for the life of the
+    /// process, which for bursty traffic is the same footprint eager creation
+    /// had -- just deferred.
+    last_used: Vec<AtomicU64>,
+    origin: Instant,
+    /// Drop a session idle longer than this. `None` disables eviction.
+    idle_ttl: Option<Duration>,
     quantised: bool,
     /// Rotating start index for session acquisition.
     ///
@@ -360,10 +386,14 @@ impl OnnxBackbone {
         for _ in 1..pool_size {
             pool.push(Mutex::new(None));
         }
+        let last_used = (0..pool_size).map(|_| AtomicU64::new(0)).collect();
 
         Ok(Self {
             pool,
             spec,
+            last_used,
+            origin: Instant::now(),
+            idle_ttl: tuning.idle_ttl_secs.map(Duration::from_secs),
             quantised: model_path
                 .file_name()
                 .and_then(|f| f.to_str())
@@ -372,6 +402,44 @@ impl OnnxBackbone {
             sig,
             hidden,
         })
+    }
+
+    /// Drop sessions idle beyond the TTL. Returns how many were freed.
+    ///
+    /// Public and synchronous rather than hidden behind a background thread:
+    /// a caller that knows it has gone quiet (a drain, a scale-down hook, a
+    /// test) can reclaim immediately, and the behaviour is assertable instead
+    /// of timing-dependent. Slot 0 is never evicted -- keeping one warm means
+    /// the next request after a quiet period pays tokenisation, not a ~40 ms
+    /// session build.
+    pub fn evict_idle(&self) -> usize {
+        let Some(ttl) = self.idle_ttl else {
+            return 0;
+        };
+        let now = self.origin.elapsed().as_secs();
+        let mut freed = 0;
+        for (i, slot) in self.pool.iter().enumerate().skip(1) {
+            let last = self.last_used[i].load(Ordering::Relaxed);
+            if now.saturating_sub(last) < ttl.as_secs() {
+                continue;
+            }
+            // try_lock, never block: a slot that is busy is by definition not
+            // idle, and a sweep must never stall a request.
+            if let Ok(mut g) = slot.try_lock() {
+                if g.take().is_some() {
+                    freed += 1;
+                }
+            }
+        }
+        freed
+    }
+
+    /// How many sessions are currently materialised.
+    pub fn live_sessions(&self) -> usize {
+        self.pool
+            .iter()
+            .filter(|s| s.try_lock().map(|g| g.is_some()).unwrap_or(true))
+            .count()
     }
 
     /// Whether the resident graph is a quantised export, for the READY line.
@@ -452,9 +520,15 @@ impl OnnxBackbone {
         let n_pool = self.pool.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n_pool;
         let mut guard = None;
+        // Track WHICH slot was taken, not where the scan started: stamping the
+        // start index would mark an idle slot as busy and leave the slot doing
+        // the work looking idle -- so eviction would free exactly the wrong one.
+        let mut taken = start;
         for k in 0..n_pool {
-            if let Ok(g) = self.pool[(start + k) % n_pool].try_lock() {
+            let idx = (start + k) % n_pool;
+            if let Ok(g) = self.pool[idx].try_lock() {
                 guard = Some(g);
+                taken = idx;
                 break;
             }
         }
@@ -467,6 +541,7 @@ impl OnnxBackbone {
         // Materialise on first use. The cost lands on one request rather than
         // on every replica's startup footprint, and only for workers that are
         // actually reached.
+        self.last_used[taken].store(self.origin.elapsed().as_secs(), Ordering::Relaxed);
         if slot.is_none() {
             *slot = Some(self.spec.build()?);
         }
@@ -533,9 +608,15 @@ impl OnnxBackbone {
         let n_pool = self.pool.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n_pool;
         let mut guard = None;
+        // Track WHICH slot was taken, not where the scan started: stamping the
+        // start index would mark an idle slot as busy and leave the slot doing
+        // the work looking idle -- so eviction would free exactly the wrong one.
+        let mut taken = start;
         for k in 0..n_pool {
-            if let Ok(g) = self.pool[(start + k) % n_pool].try_lock() {
+            let idx = (start + k) % n_pool;
+            if let Ok(g) = self.pool[idx].try_lock() {
                 guard = Some(g);
+                taken = idx;
                 break;
             }
         }
@@ -548,6 +629,7 @@ impl OnnxBackbone {
         // Materialise on first use. The cost lands on one request rather than
         // on every replica's startup footprint, and only for workers that are
         // actually reached.
+        self.last_used[taken].store(self.origin.elapsed().as_secs(), Ordering::Relaxed);
         if slot.is_none() {
             *slot = Some(self.spec.build()?);
         }

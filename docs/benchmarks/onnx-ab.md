@@ -446,7 +446,32 @@ than on whichever request happens to land on slot 7):
 | 16 | 16 | 745 MB |
 
 A 16-worker replica below peak now costs **77 MB instead of 745 MB** -- 9.7x
-less -- with peak unchanged. Against a 1Gi request that is the difference
+less -- with peak unchanged.
+
+### And a replica that spiked gives it back
+
+Lazy creation only fixes the COLD case. Without eviction, one burst to full
+width pins peak for the life of the process -- for bursty traffic that is the
+footprint eager creation had, merely deferred. `evict_idle()` drops sessions
+unused beyond `idle_ttl_secs` (default 300s):
+
+| | RSS | live sessions |
+|---|---:|---:|
+| idle baseline | 320 MB | 1 |
+| after a burst to 16 | 769 MB | 16 |
+| **after `evict_idle()`** | **489 MB** | **1 (15 freed)** |
+
+The burst costs +449 MB; eviction reclaims **280 MB of it (62%)**. The residual
+~169 MB is the allocator holding freed arenas rather than returning them to the
+OS -- ordinary `malloc` behaviour, not a leak, and it is reused by the next
+burst rather than added to.
+
+Three deliberate choices: **slot 0 is never evicted**, so the request after a
+quiet period pays tokenisation rather than a ~40 ms session build; the sweep
+uses `try_lock` and skips busy slots, so it can never take a session out from
+under a running forward; and it is a public synchronous method rather than a
+background thread, so a drain or scale-down hook can reclaim on demand and the
+behaviour is assertable instead of timing-dependent. Against a 1Gi request that is the difference
 between comfortable and marginal, and it is the honest version of the research's
 "memory" item: there is nothing to offload on an 87 MB model, but there was a
 670 MB idle footprint created by the pool, and that was worth removing.

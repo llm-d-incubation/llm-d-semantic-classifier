@@ -72,6 +72,27 @@ fn main() {
     }
     drop(be);
 
+    // Does a replica that spiked give the memory BACK? Measured with the
+    // previous pool already dropped, or its residency would be counted twice.
+    let settle = rss_mb();
+    let mut t = llm_d_sc::onnx::Tuning::default();
+    t.idle_ttl_secs = Some(0);
+    let be2 = llm_d_sc::onnx::OnnxBackbone::load_tuned(&model, 16, 1, t).expect("pool16b");
+    for _ in 0..32 {
+        let _ = be2.forward(&[2, 5, 6, 3], &[1, 1, 1, 1]).expect("forward");
+    }
+    let peak = rss_mb();
+    let freed = be2.evict_idle();
+    println!("\n  baseline after previous pool dropped: {settle:.0} MB");
+    println!("  after a burst to 16: RSS {peak:.0} MB");
+    println!(
+        "  after evict_idle():  RSS {:.0} MB ({} live, {} freed)",
+        rss_mb(),
+        be2.live_sessions(),
+        freed
+    );
+    drop(be2);
+
     let base = rss_mb();
     let mut prev = base;
     let mut held = Vec::new();
