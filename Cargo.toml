@@ -22,6 +22,10 @@ path = "src/bin/classify.rs"
 name = "llm-d-sc-gateway-probe"
 path = "src/bin/gateway-probe.rs"
 
+[[bin]]
+name = "llm-d-sc-load"
+path = "src/bin/sc-load.rs"
+
 # Demo playground: only built when the `playground` feature is enabled, so the
 # default build never pulls tiny_http or the Redis backend.
 [[bin]]
