@@ -40,7 +40,7 @@ clean:
 # Test
 # -------------------------------------------------------------------
 
-test: test-unit test-fetch-model
+test: test-unit test-fetch-model test-placement-guard
 
 test-unit:
 	cargo test --workspace --all-features --locked $(_NOCAPTURE)
@@ -51,6 +51,12 @@ test-unit:
 # lives here instead of being dropped with it.
 test-fetch-model:
 	./tests/fetch_model.sh
+
+# Offline check of the placement arm's guard: only a genuine same-node or
+# cross-node relationship may label a result. Same migration as above -- it
+# arrived in PR #33 attached to ./hack/verify, which no longer exists.
+test-placement-guard:
+	python3 -m unittest discover -s bench -p 'test_*.py'
 
 # -------------------------------------------------------------------
 # Quality
