@@ -15,6 +15,7 @@ use std::env;
 use std::io;
 use std::time::Duration;
 
+use llm_d_sc::cache::CacheEvictionPolicy;
 use llm_d_sc::classify::load_and_warm_modelcar;
 use llm_d_sc::grpc::classify::ClassifyServer;
 use llm_d_sc::http::{HttpServer, SharedReadiness, DEFAULT_HTTP_LISTEN};
@@ -28,6 +29,21 @@ const DEFAULT_MODEL_DIR: &str = "/models";
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 const SHUTDOWN_GRACE_ENV: &str = "LLM_D_SC_SHUTDOWN_GRACE_SECS";
 
+/// Optional exact-result cache eviction policy. FIFO is the compatible default.
+const CACHE_EVICTION_ENV: &str = "LLM_D_SC_CACHE_EVICTION";
+
+fn parse_cache_policy(value: Option<&str>) -> io::Result<CacheEvictionPolicy> {
+    match value {
+        Some(value) => value.parse().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CACHE_EVICTION_ENV}: {error}"),
+            )
+        }),
+        None => Ok(CacheEvictionPolicy::default()),
+    }
+}
+
 fn main() -> io::Result<()> {
     let listen = env::var("LLM_D_SC_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_string());
     let model_dir =
@@ -38,6 +54,16 @@ fn main() -> io::Result<()> {
             "LLM_D_SC_MODEL_DIR must not be empty",
         ));
     }
+    let cache_policy = match env::var(CACHE_EVICTION_ENV) {
+        Ok(value) => parse_cache_policy(Some(&value))?,
+        Err(env::VarError::NotPresent) => parse_cache_policy(None)?,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CACHE_EVICTION_ENV} must be valid Unicode"),
+            ));
+        }
+    };
 
     // Real model lifecycle: validate the ModelCar required-files layout, load
     // tokenizer + config + safetensors, build the Candle classifier, and run a
@@ -53,11 +79,15 @@ fn main() -> io::Result<()> {
 
     // Only a loaded+warmed classifier reaches here, so the server reports READY.
     // The engine is READ from the classifier, never hardcoded: an operator must
-    // be able to tell from the logs which executor actually loaded.
+    // be able to tell from the logs which executor actually loaded. Deliberately
+    // NOT "resident Candle classifier" -- on this branch the executor may be
+    // onnxruntime or onnxruntime/int8, and a hardcoded engine name in the READY
+    // line is exactly how a silently-skipped ONNX export stays invisible.
     let engine = classifier.engine();
-    let server = ClassifyServer::bind_with_classifier(&listen, classifier)?;
+    let server =
+        ClassifyServer::bind_with_classifier_and_cache_policy(&listen, classifier, cache_policy)?;
     eprintln!(
-        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; engine {engine}; READY (classifier loaded and warmed)",
+        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; engine {engine}; cache eviction {cache_policy:?}; READY (classifier loaded and warmed)",
         server.local_addr()
     );
 
@@ -145,4 +175,35 @@ fn main() -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u007_omitted_cache_policy_defaults_to_fifo() {
+        assert_eq!(parse_cache_policy(None).unwrap(), CacheEvictionPolicy::Fifo);
+    }
+
+    #[test]
+    fn u007_explicit_cache_policies_parse() {
+        assert_eq!(
+            parse_cache_policy(Some("fifo")).unwrap(),
+            CacheEvictionPolicy::Fifo
+        );
+        assert_eq!(
+            parse_cache_policy(Some("lru")).unwrap(),
+            CacheEvictionPolicy::Lru
+        );
+    }
+
+    #[test]
+    fn u007_invalid_cache_policy_is_actionable() {
+        let error = parse_cache_policy(Some("random")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains(CACHE_EVICTION_ENV));
+        assert!(message.contains("expected 'fifo' or 'lru'"));
+    }
 }

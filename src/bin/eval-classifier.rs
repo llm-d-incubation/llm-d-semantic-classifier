@@ -216,7 +216,12 @@ fn main() {
         for (t, truth, pred, c) in errors.iter().take(25) {
             println!(
                 "  {truth} -> {pred} (conf {c:.2})  \"{}\"",
-                &t[..t.char_indices().map(|(i, _)| i).take_while(|&i| i <= 72).last().unwrap_or(0)]
+                &t[..t
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .take_while(|&i| i <= 72)
+                    .last()
+                    .unwrap_or(0)]
             );
         }
     }
