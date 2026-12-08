@@ -1,0 +1,158 @@
+# Praxis gateway + two latency-separated endpoint simulators.
+#
+# Mirrors the v0.2 round-2 topology: :8080 routes semantically via the llm_d_sc
+# filter, :8081 is an identical chain with a STATIC router. The delta between
+# the two ports is the cost of deciding semantically -- which is the only way
+# to separate classification cost from gateway cost.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: praxis-config}
+data:
+  praxis.yaml: |
+    admin: {address: "0.0.0.0:9901", verbose: false}
+    insecure_options: {allow_public_admin: true}
+    listeners:
+      - {name: http,     address: "0.0.0.0:8080", filter_chains: [ai-routing]}
+      - {name: baseline, address: "0.0.0.0:8081", filter_chains: [baseline]}
+    filter_chains:
+      - name: ai-routing
+        filters:
+          - filter: request_id
+          - filter: llm_d_sc
+            # HEADLESS service + balance_endpoints, not the ClusterIP.
+            #
+            # Against the ClusterIP the filter holds ONE lazily-connected HTTP/2
+            # channel; kube-proxy balances at connect time, so a multiplexed
+            # channel pins to a single pod forever. Measured here at 3 replicas:
+            # one pod served 143,598 classifications and the other two served
+            # ZERO, and scaling 1->2->3 moved throughput 487 -> 500 -> 500/s.
+            # The headless name resolves to the pod IPs, and balance_endpoints
+            # spreads across them.
+            endpoint: "llm-d-sc-headless.scbench.svc.cluster.local:50051"
+            balance_endpoints: true
+            resolve_interval_ms: 5000
+            default_cluster: small
+            timeout_ms: 1000
+            routes:
+              - {label: MINIMAL,  cluster: small}
+              - {label: LOW,      cluster: small}
+              - {label: MODERATE, cluster: large}
+              - {label: HIGH,     cluster: large}
+          - filter: load_balancer
+            clusters:
+              - {name: small, endpoints: ["ep-small.scbench.svc.cluster.local:8000"]}
+              - {name: large, endpoints: ["ep-large.scbench.svc.cluster.local:8000"]}
+      # Identical to ai-routing EXCEPT the cluster is chosen statically. The
+      # delta between :8080 and :8081 is therefore the cost of deciding
+      # semantically -- classification plus the filter's round trip -- with
+      # gateway and endpoint cost held constant. Praxis refuses a chain whose
+      # load_balancer has no cluster-selecting filter before it, which is how
+      # the first version of this config failed validation at startup.
+      - name: baseline
+        filters:
+          - filter: request_id
+          - filter: router
+            routes:
+              - path_prefix: "/"
+                cluster: small
+          - filter: load_balancer
+            clusters:
+              - {name: small, endpoints: ["ep-small.scbench.svc.cluster.local:8000"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: praxis, labels: {app: praxis, component: gateway}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: praxis}}
+  template:
+    metadata: {labels: {app: praxis, component: gateway}}
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {component: driver}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: praxis
+          image: debian:bookworm-slim
+          command: ["/work/bin/praxis","--config","/cfg/praxis.yaml"]
+          ports: [{containerPort: 8080},{containerPort: 8081},{containerPort: 9901}]
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: cfg, mountPath: /cfg}
+          resources:
+            requests: {cpu: "8", memory: 4Gi}
+            limits:   {cpu: "16", memory: 8Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-rwx}}
+        - {name: cfg, configMap: {name: praxis-config}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: praxis}
+spec:
+  selector: {app: praxis}
+  ports:
+    - {name: ai,       port: 8080, targetPort: 8080}
+    - {name: baseline, port: 8081, targetPort: 8081}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ep-small, labels: {app: ep-small, component: endpoint}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ep-small}}
+  template:
+    metadata: {labels: {app: ep-small, component: endpoint}}
+    spec:
+      containers:
+        - name: ep
+          image: docker.io/library/python:3.11-slim
+          command: ["python3","/work/sim/endpoint.py"]
+          env:
+            - {name: TIER, value: "small"}
+            - {name: MOCK_TTFT_MS, value: "5"}
+            - {name: PORT, value: "8000"}
+          ports: [{containerPort: 8000}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {cpu: "8", memory: 4Gi}}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-rwx}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ep-small}
+spec:
+  selector: {app: ep-small}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ep-large, labels: {app: ep-large, component: endpoint}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ep-large}}
+  template:
+    metadata: {labels: {app: ep-large, component: endpoint}}
+    spec:
+      containers:
+        - name: ep
+          image: docker.io/library/python:3.11-slim
+          command: ["python3","/work/sim/endpoint.py"]
+          env:
+            - {name: TIER, value: "large"}
+            - {name: MOCK_TTFT_MS, value: "200"}
+            - {name: PORT, value: "8000"}
+          ports: [{containerPort: 8000}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {cpu: "8", memory: 4Gi}}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-rwx}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ep-large}
+spec:
+  selector: {app: ep-large}
+  ports: [{port: 8000, targetPort: 8000}]

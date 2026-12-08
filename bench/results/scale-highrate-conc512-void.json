@@ -1,0 +1,57 @@
+[
+  {
+    "phase": "scale",
+    "engine_arm": "candle",
+    "replicas": 1,
+    "offered_rate": 600,
+    "server_cls_per_sec": 81.7,
+    "spread_pct": 16.1,
+    "client_rps": 84.51383910452499,
+    "completed": 2958,
+    "errors": 24454,
+    "mean_ms": 3031.8040890912857,
+    "driver_ceiling_rps": 168.87634720271797,
+    "driver_limited": false,
+    "attainment_pct": 13.6,
+    "saturated": true,
+    "per_pod_served": {
+      "llm-d-sc-b9475fbcb-n7lsj": 4224
+    },
+    "unique_texts": true,
+    "run_nonce": 1791895407294683581,
+    "classifier_model_dir": "/local/models/cost",
+    "p50_ms": 3030.6749210000003,
+    "p90_ms": 3270.88378,
+    "p95_ms": 3342.533308,
+    "p99_ms": 3421.131049,
+    "max_ms": 3507.15582
+  },
+  {
+    "phase": "scale",
+    "engine_arm": "candle",
+    "replicas": 2,
+    "offered_rate": 600,
+    "server_cls_per_sec": 198.1,
+    "spread_pct": 19.0,
+    "client_rps": 201.6281806789181,
+    "completed": 7057,
+    "errors": 18489,
+    "mean_ms": 2485.6208614171705,
+    "driver_ceiling_rps": 205.98475332560756,
+    "driver_limited": true,
+    "attainment_pct": 33.0,
+    "saturated": true,
+    "per_pod_served": {
+      "llm-d-sc-b9475fbcb-n7lsj": 4349,
+      "llm-d-sc-b9475fbcb-vghgl": 5589
+    },
+    "unique_texts": true,
+    "run_nonce": 1791895725826056855,
+    "classifier_model_dir": "/local/models/cost",
+    "p50_ms": 2424.196986,
+    "p90_ms": 2943.975412,
+    "p95_ms": 3025.850528,
+    "p99_ms": 3242.694287,
+    "max_ms": 3381.827647
+  }
+]

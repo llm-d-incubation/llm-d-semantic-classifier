@@ -1,0 +1,80 @@
+[
+  {
+    "unique_texts": true,
+    "classifier_model_dir": "/local/models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791904577415841098,
+    "stack": "llmd-rr",
+    "listener": "ai",
+    "replicas": 1,
+    "offered_rate": 600,
+    "classifier_cls_per_sec": 267.8,
+    "spread_pct": 20.5,
+    "gateway_rps": 257.7128590453509,
+    "completed": 9020,
+    "errors": 0,
+    "routed_small": 3916,
+    "routed_large": 7888,
+    "per_pod_served": {
+      "llm-d-sc-5b5f4cd949-6d825": 11734
+    },
+    "p50_ms": 1010.461314,
+    "p90_ms": 1134.2490830000002,
+    "p95_ms": 1156.801059,
+    "p99_ms": 1186.94681,
+    "max_ms": 1214.983747
+  },
+  {
+    "unique_texts": true,
+    "classifier_model_dir": "/local/models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791904860930709159,
+    "stack": "llmd-rr",
+    "listener": "ai",
+    "replicas": 2,
+    "offered_rate": 600,
+    "classifier_cls_per_sec": 495.1,
+    "spread_pct": 16.8,
+    "gateway_rps": 508.97014840971127,
+    "completed": 17814,
+    "errors": 0,
+    "routed_small": 7287,
+    "routed_large": 16008,
+    "per_pod_served": {
+      "llm-d-sc-5b5f4cd949-6d825": 11524,
+      "llm-d-sc-5b5f4cd949-kdnvn": 11647
+    },
+    "p50_ms": 379.966772,
+    "p90_ms": 935.003662,
+    "p95_ms": 968.007216,
+    "p99_ms": 1013.684176,
+    "max_ms": 1094.4246449999998
+  },
+  {
+    "unique_texts": true,
+    "classifier_model_dir": "/local/models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791905141865339922,
+    "stack": "llmd-rr",
+    "listener": "ai",
+    "replicas": 3,
+    "offered_rate": 600,
+    "classifier_cls_per_sec": 561.6,
+    "spread_pct": 10.8,
+    "gateway_rps": 565.6268573044608,
+    "completed": 19797,
+    "errors": 0,
+    "routed_small": 12809,
+    "routed_large": 12709,
+    "per_pod_served": {
+      "llm-d-sc-5b5f4cd949-jhpgb": 7735,
+      "llm-d-sc-5b5f4cd949-6d825": 8506,
+      "llm-d-sc-5b5f4cd949-kdnvn": 8506
+    },
+    "p50_ms": 265.52236600000003,
+    "p90_ms": 1010.4356269999998,
+    "p95_ms": 1011.211482,
+    "p99_ms": 1076.3295779999999,
+    "max_ms": 1203.912093
+  }
+]

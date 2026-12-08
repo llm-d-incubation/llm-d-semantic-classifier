@@ -1,0 +1,140 @@
+[
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 3266
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791931962737280842,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 50,
+    "classifier_cls_per_sec": 50.2,
+    "spread_pct": 31.9,
+    "adapter_rps": 49.48562171932417,
+    "completed": 1732,
+    "errors": 0,
+    "mean_ms": 18.98146103983835,
+    "p50_ms": 15.716833999999999,
+    "p90_ms": 34.679100999999996,
+    "p95_ms": 36.092371,
+    "p99_ms": 38.843311,
+    "max_ms": 46.099824
+  },
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 5589
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791932037643161584,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 100,
+    "classifier_cls_per_sec": 103.0,
+    "spread_pct": 18.2,
+    "adapter_rps": 101.57124225204383,
+    "completed": 3555,
+    "errors": 0,
+    "mean_ms": 18.689592131645608,
+    "p50_ms": 15.145997,
+    "p90_ms": 34.798421000000005,
+    "p95_ms": 36.711432,
+    "p99_ms": 41.808573,
+    "max_ms": 54.470447
+  },
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 10202
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791932102905492530,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 200,
+    "classifier_cls_per_sec": 208.5,
+    "spread_pct": 20.4,
+    "adapter_rps": 205.39963276893087,
+    "completed": 7189,
+    "errors": 0,
+    "mean_ms": 18.930344923911527,
+    "p50_ms": 14.854472000000001,
+    "p90_ms": 36.315713,
+    "p95_ms": 38.600669999999994,
+    "p99_ms": 44.542928,
+    "max_ms": 66.995681
+  },
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 14649
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791932163627356799,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 300,
+    "classifier_cls_per_sec": 304.6,
+    "spread_pct": 18.8,
+    "adapter_rps": 303.0566131488181,
+    "completed": 10607,
+    "errors": 0,
+    "mean_ms": 19.500386576694652,
+    "p50_ms": 14.949883,
+    "p90_ms": 37.819303999999995,
+    "p95_ms": 40.140625,
+    "p99_ms": 48.344403,
+    "max_ms": 61.670438000000004
+  },
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 21574
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791932222593098961,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 450,
+    "classifier_cls_per_sec": 451.4,
+    "spread_pct": 15.8,
+    "adapter_rps": 454.34206116152836,
+    "completed": 15902,
+    "errors": 0,
+    "mean_ms": 20.612765336372764,
+    "p50_ms": 15.879833999999999,
+    "p90_ms": 39.98964,
+    "p95_ms": 42.19124,
+    "p99_ms": 48.417635,
+    "max_ms": 70.040707
+  },
+  {
+    "per_pod_served": {
+      "llm-d-sc-onnx-7db7bbd57f-2kk6f": 30129
+    },
+    "unique_texts": true,
+    "classifier_model_dir": "/work/onnx-models/cost-int8",
+    "classifier_onnx_off": "0",
+    "run_nonce": 1791932280311319919,
+    "stack": "vsr-waldorf",
+    "replicas": 1,
+    "offered_rate": 650,
+    "classifier_cls_per_sec": 654.2,
+    "spread_pct": 17.1,
+    "adapter_rps": 653.0559685878764,
+    "completed": 22857,
+    "errors": 0,
+    "mean_ms": 26.672480459684152,
+    "p50_ms": 23.897392,
+    "p90_ms": 49.843572,
+    "p95_ms": 57.378319999999995,
+    "p99_ms": 71.568016,
+    "max_ms": 110.530069
+  }
+]

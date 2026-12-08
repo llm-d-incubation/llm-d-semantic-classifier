@@ -1,0 +1,80 @@
+# llm-d-sc on Waldorf for the engine comparison, deployed ALONGSIDE the existing
+# v0.2 deployment rather than replacing it, so the standing environment is left
+# intact and the two can be compared.
+#
+# Everything is the ARO campaign's artifact set, byte-identical: the same `cost`
+# and `cost-int8` model dirs, the same ORT dylib, the same onnx-exp server
+# binary, the same 200k corpus. The ONLY intended difference from the ARO
+# measurement is the CPU: EPYC 9274F (Zen 4, HAS avx512_vnni) here against
+# Xeon 8171M (Skylake-SP, NO vnni) there. That is the whole point of this run.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-d-sc-onnx
+  namespace: cnuland-dev
+  labels: {app: llm-d-sc-onnx, component: classifier-onnx}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: llm-d-sc-onnx}}
+  template:
+    metadata: {labels: {app: llm-d-sc-onnx, component: classifier-onnx}}
+    spec:
+      # gd91fda is out of disk: its kubelet cannot write /var/lib/cni/results, so
+      # every pod sandbox creation there fails with "no space left on device" and
+      # the pod sits in ContainerCreating forever. The scheduler keeps selecting
+      # it because the condition is not surfaced as a taint or a node condition
+      # it respects. This blocked the 2-replica scaling arm: one replica Ready,
+      # the other stuck 18 minutes on that node. Shared-cluster problem, excluded
+      # here by hostname so the bench can proceed.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["gd91fda"]
+      containers:
+        - name: llm-d-sc
+          image: debian:bookworm-slim
+          command: ["/work/onnx-bin/llm-d-sc-server-onnx"]
+          env:
+            # Patched per arm by the campaign; candle is the starting point.
+            - {name: LLM_D_SC_MODEL_DIR,        value: /work/onnx-models/cost}
+            - {name: LLM_D_SC_DISABLE_ONNX,     value: "1"}
+            - {name: LLM_D_SC_CLASSIFIER,       value: cost}
+            - {name: LLM_D_SC_LISTEN,           value: "0.0.0.0:50051"}
+            - {name: LLM_D_SC_INFERENCE_WORKERS, value: "16"}
+            - {name: LLM_D_SC_CACHE,            value: exact}
+            - {name: LLM_D_SC_METRICS_LOG_SECS, value: "1"}
+            - {name: ORT_DYLIB_PATH,            value: /work/onnx-lib/libonnxruntime.so}
+            - {name: LD_LIBRARY_PATH,           value: /work/onnx-lib}
+            - {name: RAYON_NUM_THREADS,         value: "1"}
+          ports: [{name: grpc, containerPort: 50051}]
+          readinessProbe:
+            tcpSocket: {port: 50051}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts: [{name: work, mountPath: /work}]
+          # 16 CPU to match the ARO measurement exactly. The node is larger
+          # here, so the limit is what makes the two comparable.
+          resources:
+            requests: {cpu: "16", memory: 8Gi}
+            limits:   {cpu: "16", memory: 20Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-d-sc-onnx, namespace: cnuland-dev, labels: {app: llm-d-sc-onnx}}
+spec:
+  selector: {app: llm-d-sc-onnx}
+  ports: [{name: grpc, port: 50051, targetPort: 50051}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-d-sc-onnx-headless, namespace: cnuland-dev, labels: {app: llm-d-sc-onnx}}
+spec:
+  clusterIP: None
+  selector: {app: llm-d-sc-onnx}
+  ports: [{name: grpc, port: 50051, targetPort: 50051}]

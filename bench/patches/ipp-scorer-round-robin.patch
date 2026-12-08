@@ -1,0 +1,38 @@
+Subject: bench-only: give the IPP scorer's gRPC client a round_robin balancer
+
+The scorer holds ONE lazily-created *grpc.ClientConn (pkg/scorer/client.go),
+and grpc.NewClient defaults to the pick_first balancer. pick_first latches onto
+a single resolved address and stays there for the life of the connection, so
+against a ClusterIP the whole classifier fleet is reached through one pod --
+the same defect the Praxis filter had, where at 3 replicas one pod served
+143,598 classifications and the other two served ZERO, and scaling 1->2->3
+moved throughput 487 -> 500 -> 500/s.
+
+This patch is applied in the BUILD POD only, to produce a second binary
+(scorer-runner-rr) for the llmd-rr benchmark arm. The upstream repo is left
+alone deliberately: the as-shipped behaviour is itself a measurement, and the
+report compares the two.
+
+Two changes, both required together:
+  - round_robin via WithDefaultServiceConfig, so the balancer spreads RPCs over
+    every address the resolver returns;
+  - the dns:/// scheme, so the resolver re-resolves and returns ALL addresses
+    behind a headless service rather than the single ClusterIP VIP. round_robin
+    over a ClusterIP is still one address and changes nothing.
+
+--- a/pkg/scorer/client.go
++++ b/pkg/scorer/client.go
+@@
+ 		conn, err := grpc.NewClient(
+ 			c.target,
+ 			grpc.WithTransportCredentials(insecure.NewCredentials()),
++			// bench: spread RPCs across every address the resolver returns.
++			// Without this, grpc's default pick_first pins the single
++			// multiplexed connection to one classifier pod forever.
++			grpc.WithDefaultServiceConfig(
++				`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+ 			grpc.WithKeepaliveParams(keepalive.ClientParameters{
+ 				Time:                keepAliveInterval,
+ 				PermitWithoutStream: true,
+ 			}),
+ 		)

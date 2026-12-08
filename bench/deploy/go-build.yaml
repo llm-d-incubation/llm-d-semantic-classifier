@@ -1,0 +1,41 @@
+# Go builder for the llm-d arm's scorer-runner (IPP runner + llm-d-sc Scorer plugin).
+#
+# The upstream POC ships an OpenShift BuildConfig that produces a container
+# image. This bench does not need an image: every other binary here (llm-d-sc
+# server, Praxis, the driver, the vSR adapter) is built onto the shared RWX PVC
+# and exec'd from /work/bin by a thin pod. Using the same pattern for IPP keeps
+# the arm comparable and skips the registry round trip entirely.
+#
+# The build runs strictly from the committed vendor/ tree with the network off:
+# go.mod carries a `replace` for the upstream IPP module pointing at a path on
+# the developer's laptop, so `go mod download` cannot work in here. Vendoring
+# resolves it offline.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go-build
+  namespace: scbench
+  labels: {app: llm-d-sc-bench, component: go-build}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: build
+      image: golang:1.26-bookworm
+      command: ["/bin/bash", "-c"]
+      args: ["set -euxo pipefail; go version; echo GO-BUILDER-READY; sleep infinity"]
+      env:
+        - {name: GOFLAGS, value: "-mod=vendor"}
+        - {name: GOPROXY, value: "off"}
+        - {name: CGO_ENABLED, value: "0"}
+        - {name: GOCACHE, value: /build/gocache}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: build, mountPath: /build}
+      resources:
+        requests: {cpu: "4", memory: 4Gi}
+        limits:   {cpu: "8", memory: 8Gi}
+  volumes:
+    - name: work
+      persistentVolumeClaim: {claimName: bench-rwx}
+    - name: build
+      emptyDir: {}

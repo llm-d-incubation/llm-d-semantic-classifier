@@ -1,0 +1,38 @@
+# Load driver on Waldorf. 24 CPU and anti-affinity off the classifier, matching
+# the ARO bench: a driver sharing a kernel with its target competes for the same
+# softirq and NIC budget, and the measurement becomes partly about the client.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: onnx-driver
+  namespace: cnuland-dev
+  labels: {app: llm-d-sc-bench, component: onnx-driver}
+spec:
+  restartPolicy: Never
+  affinity:
+    # gd91fda is out of disk: the kubelet cannot write /var/lib/cni/results and
+    # every pod sandbox creation fails with "no space left on device". The
+    # scheduler keeps selecting it because the condition is not reflected in a
+    # taint or a node condition it respects, so it is excluded by hostname here.
+    # This is a shared-cluster node problem, not a bench problem.
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["gd91fda"]
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector: {matchLabels: {component: classifier-onnx}}
+  containers:
+    - name: driver
+      image: debian:bookworm-slim
+      command: ["sleep", "infinity"]
+      volumeMounts: [{name: work, mountPath: /work}]
+      resources:
+        requests: {cpu: "24", memory: 8Gi}
+        limits:   {cpu: "32", memory: 16Gi}
+  volumes:
+    - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}

@@ -1,0 +1,57 @@
+# vSR adapter on Waldorf, pointed at MY classifier, deployed alongside the
+# standing one rather than repointing it.
+#
+# Purpose: does the endpoint-pinning defect (XS-16) reproduce on different
+# hardware, a different kube-proxy and a different Kubernetes distribution? The
+# defect is architectural -- one long-lived multiplexed gRPC channel to a
+# ClusterIP, balanced once at connect time -- so it SHOULD reproduce, and
+# confirming that turns "three codebases on one cluster" into a finding that is
+# hard to dismiss as environmental.
+#
+# Deliberately the CLUSTERIP, not the headless service: that is what the shipped
+# adapter uses and what the defect depends on.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vsr-adapter-onnx
+  namespace: cnuland-dev
+  labels: {app: vsr-adapter-onnx, component: vsr-onnx}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: vsr-adapter-onnx}}
+  template:
+    metadata: {labels: {app: vsr-adapter-onnx, component: vsr-onnx}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["gd91fda"]   # out of disk; see waldorf-driver.yaml
+      containers:
+        - name: adapter
+          image: debian:bookworm-slim
+          command: ["/work/bin/llm-d-sc-vsr-adapter"]
+          env:
+            - {name: LLM_D_SC_ENDPOINT, value: "http://llm-d-sc-onnx.cnuland-dev.svc.cluster.local:50051"}
+            - {name: VSR_ADAPTER_LISTEN, value: "0.0.0.0:8080"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts: [{name: work, mountPath: /work}]
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits:   {cpu: "8", memory: 4Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vsr-adapter-onnx, namespace: cnuland-dev, labels: {app: vsr-adapter-onnx}}
+spec:
+  selector: {app: vsr-adapter-onnx}
+  ports: [{name: http, port: 8080, targetPort: 8080}]

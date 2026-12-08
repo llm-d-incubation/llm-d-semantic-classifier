@@ -1,0 +1,314 @@
+# llm-d arm: Envoy ext_proc -> Inference Payload Processor -> llm-d-sc.
+#
+# This is the third data plane in the campaign, and it is the one that most
+# closely matches how llm-d itself routes: the gateway asks an external
+# processor for a decision before route matching, and the processor consults
+# llm-d-sc over the SAME frozen gRPC Classify contract the other two arms use.
+#
+# Adapted from ~/llm-d-ipp-scorer/deploy/k8s with four deliberate changes, so
+# the arm is comparable to the Praxis arm rather than to the upstream POC:
+#   1. Model names are tier-small / tier-large and the routes map is the SAME
+#      sensitivity -> tier mapping the Praxis filter uses (MINIMAL/LOW -> small,
+#      MODERATE/HIGH -> large). A different mapping would make the routed_small
+#      / routed_large split incomparable across stacks.
+#   2. Upstreams are the SAME two latency-separated endpoint simulators
+#      (ep-small / ep-large on :8000), so endpoint cost is held constant and the
+#      cross-stack delta is data-plane cost only.
+#   3. No credential injection and no render-config initContainer: the upstream
+#      POC injects a bearer token on one route, which is irrelevant here and
+#      would add a per-request header mutation the other arms do not pay.
+#   4. IPP runs the scorer-runner binary off the shared RWX PVC instead of an
+#      image from the internal registry, matching how every other binary in
+#      this bench is deployed.
+#
+# InferencePool/EPP are deliberately absent: this cluster has the Gateway API
+# CRDs but no InferencePool CRD and no gateway controller, and the ext_proc
+# contract is what llm-d's EPP speaks anyway. What is measured here is the
+# ext_proc -> IPP -> llm-d-sc path, which is the part llm-d-sc participates in.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ipp-models, labels: {app: llmd-bench}}
+data:
+  models.json: |
+    {
+      "models": [
+        {"name": "tier-small"},
+        {"name": "tier-large"}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: ipp-config, labels: {app: llmd-bench}}
+data:
+  ipp-config.yaml: |
+    apiVersion: llm-d.ai/v1alpha1
+    kind: PayloadProcessorConfig
+    plugins:
+    - type: llm-d-sc-scorer
+      parameters:
+        # ClusterIP, which is what the POC ships. The scorer holds ONE lazily
+        # created *grpc.ClientConn with gRPC's default pick_first balancer, so
+        # this pins to a single classifier pod exactly as the Praxis filter did
+        # against the ClusterIP. That is measured here on purpose: the scaling
+        # arms show what it costs, and llmd-rr is the round_robin counterpart.
+        endpoint: "llm-d-sc.scbench.svc.cluster.local:50051"
+        signal: ""
+        timeout_ms: 1000
+        default_model: "tier-small"
+        min_score: 0.0
+        routes:
+          MINIMAL:  "tier-small"
+          LOW:      "tier-small"
+          MODERATE: "tier-large"
+          HIGH:     "tier-large"
+    - type: model-selector
+    - type: max-score-picker
+    - type: body-field-to-header
+      parameters:
+        fieldName: model
+        headerName: X-Gateway-Model-Name
+    - type: model-config-datasource
+      parameters:
+        modelsPath: /etc/llm-d/models.json
+    datalayer:
+      datasources:
+      - pluginRef: model-config-datasource
+    profiles:
+    - name: default
+      plugins:
+        request:
+        - pluginRef: model-selector
+        - pluginRef: llm-d-sc-scorer
+          weight: 1.0
+        - pluginRef: max-score-picker
+        - pluginRef: body-field-to-header
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: llmd-envoy-config, labels: {app: llmd-bench}}
+data:
+  envoy.yaml: |
+    admin:
+      address: {socket_address: {address: 127.0.0.1, port_value: 9901}}
+    static_resources:
+      listeners:
+      - name: http_listener
+        address: {socket_address: {address: 0.0.0.0, port_value: 8080}}
+        filter_chains:
+        - filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: ingress_http
+              # No access log. At 900 rps a per-request JSON log line is itself a
+              # measurable cost and would be charged to the data plane under test.
+              route_config:
+                name: local_route
+                virtual_hosts:
+                - name: llm
+                  domains: ["*"]
+                  routes:
+                  - name: route-large
+                    match:
+                      prefix: "/"
+                      headers:
+                      - name: X-Gateway-Model-Name
+                        string_match: {exact: "tier-large"}
+                    route: {cluster: tier-large, timeout: 60s}
+                  - name: route-small
+                    match:
+                      prefix: "/"
+                      headers:
+                      - name: X-Gateway-Model-Name
+                        string_match: {exact: "tier-small"}
+                    route: {cluster: tier-small, timeout: 60s}
+                  # Fail-open: anything unclassified still gets served.
+                  - name: route-default
+                    match: {prefix: "/"}
+                    route: {cluster: tier-small, timeout: 60s}
+              http_filters:
+              - name: envoy.filters.http.ext_proc
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                  grpc_service:
+                    envoy_grpc: {cluster_name: ipp}
+                    timeout: 10s
+                  # IPP defers its headers response until the body arrives, so the
+                  # body must be delivered without Envoy first waiting on a headers
+                  # response. BUFFERED deadlocks: Envoy holds the body waiting for a
+                  # headers response IPP will not send until it sees the body.
+                  processing_mode:
+                    request_header_mode: SEND
+                    request_body_mode: FULL_DUPLEX_STREAMED
+                    response_header_mode: SKIP
+                    response_body_mode: NONE
+                    request_trailer_mode: SEND
+                    response_trailer_mode: SKIP
+                  allow_mode_override: true
+                  message_timeout: 10s
+                  failure_mode_allow: true
+              - name: envoy.filters.http.router
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      # Identical chain MINUS the ext_proc filter, routing statically to
+      # tier-small. The :8080 - :8081 delta is the cost of deciding semantically
+      # through ext_proc -> IPP -> llm-d-sc, with Envoy and endpoint cost held
+      # constant. This is the same control the Praxis arm uses on its :8081, so
+      # the "semantic decision cost" figures are comparable across stacks.
+      - name: baseline_listener
+        address: {socket_address: {address: 0.0.0.0, port_value: 8081}}
+        filter_chains:
+        - filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: baseline_http
+              route_config:
+                name: baseline_route
+                virtual_hosts:
+                - name: llm
+                  domains: ["*"]
+                  routes:
+                  - name: route-static-small
+                    match: {prefix: "/"}
+                    route: {cluster: tier-small, timeout: 60s}
+              http_filters:
+              - name: envoy.filters.http.router
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+      clusters:
+      - name: ipp
+        type: STRICT_DNS
+        lb_policy: ROUND_ROBIN
+        connect_timeout: 2s
+        typed_extension_protocol_options:
+          envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+            "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+            explicit_http_config: {http2_protocol_options: {}}
+        load_assignment:
+          cluster_name: ipp
+          endpoints:
+          - lb_endpoints:
+            - endpoint: {address: {socket_address: {address: ipp.scbench.svc.cluster.local, port_value: 9004}}}
+      - name: tier-small
+        type: STRICT_DNS
+        lb_policy: ROUND_ROBIN
+        connect_timeout: 2s
+        load_assignment:
+          cluster_name: tier-small
+          endpoints:
+          - lb_endpoints:
+            - endpoint: {address: {socket_address: {address: ep-small.scbench.svc.cluster.local, port_value: 8000}}}
+      - name: tier-large
+        type: STRICT_DNS
+        lb_policy: ROUND_ROBIN
+        connect_timeout: 2s
+        load_assignment:
+          cluster_name: tier-large
+          endpoints:
+          - lb_endpoints:
+            - endpoint: {address: {socket_address: {address: ep-large.scbench.svc.cluster.local, port_value: 8000}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ipp, labels: {app: ipp, component: ipp}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ipp}}
+  template:
+    metadata: {labels: {app: ipp, component: ipp}}
+    spec:
+      # Off the driver node, same rule the other arms follow: a data plane
+      # sharing a kernel with its load generator competes for the same softirq
+      # and NIC budget and the measurement becomes partly about the client.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {component: driver}}
+      containers:
+        - name: ipp
+          image: debian:bookworm-slim
+          command: ["/work/bin/scorer-runner"]
+          args:
+            - "--config-file=/etc/ipp/ipp-config.yaml"
+            - "--grpc-port=9004"
+            - "--grpc-health-port=9005"
+            - "--metrics-port=9090"
+            - "--secure-serving=false"
+            - "--tracing=false"
+            - "--metrics-endpoint-auth=false"
+          ports:
+            - {name: grpc, containerPort: 9004}
+            - {name: health, containerPort: 9005}
+            - {name: metrics, containerPort: 9090}
+          startupProbe:
+            tcpSocket: {port: health}
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: grpc}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: ipp-config, mountPath: /etc/ipp, readOnly: true}
+            - {name: ipp-models, mountPath: /etc/llm-d, readOnly: true}
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits:   {cpu: "8", memory: 4Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-rwx}}
+        - {name: ipp-config, configMap: {name: ipp-config}}
+        - {name: ipp-models, configMap: {name: ipp-models}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ipp, labels: {app: ipp}}
+spec:
+  selector: {app: ipp}
+  ports:
+    - {name: grpc, port: 9004, targetPort: 9004}
+    - {name: metrics, port: 9090, targetPort: 9090}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llmd-envoy, labels: {app: llmd-envoy, component: gateway}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: llmd-envoy}}
+  template:
+    metadata: {labels: {app: llmd-envoy, component: gateway}}
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector: {matchLabels: {component: driver}}
+      containers:
+        - name: envoy
+          image: envoyproxy/envoy:v1.34-latest
+          args: ["-c", "/etc/envoy/envoy.yaml", "--concurrency", "8"]
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: baseline, containerPort: 8081}
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: cfg, mountPath: /etc/envoy, readOnly: true}
+          resources:
+            requests: {cpu: "6", memory: 2Gi}
+            limits:   {cpu: "8", memory: 4Gi}
+      volumes:
+        - {name: cfg, configMap: {name: llmd-envoy-config}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llmd-envoy, labels: {app: llmd-envoy}}
+spec:
+  selector: {app: llmd-envoy}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: baseline, port: 8081, targetPort: 8081}

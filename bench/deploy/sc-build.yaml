@@ -1,0 +1,44 @@
+# Long-lived Rust builder for the bench binaries (driver, server, vSR adapter).
+#
+# A Job would be cleaner for a one-shot build, but the campaign needs ITERATIVE
+# rebuilds: every driver defect found mid-campaign (body shape, pacing, window
+# edges) means another compile. A sleeping pod keeps the warm CARGO_HOME and the
+# incremental target dir, turning a 4-minute cold build into ~20 seconds.
+#
+# /work is the RWX azurefile PVC the driver also mounts, so the built binary
+# lands where sc-driver already execs it. CARGO_TARGET_DIR is deliberately NOT
+# on that PVC: rustc writes tens of thousands of small files and azurefile's
+# per-file round trip makes that pathologically slow.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sc-build
+  namespace: scbench
+  labels: {app: llm-d-sc-bench, component: build}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: build
+      image: rust:1-bookworm
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends protobuf-compiler build-essential pkg-config ca-certificates
+          echo BUILDER-READY
+          sleep infinity
+      env:
+        - {name: CARGO_TARGET_DIR, value: /build/target}
+        - {name: CARGO_HOME, value: /build/cargo}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: build, mountPath: /build}
+      resources:
+        requests: {cpu: "8", memory: 8Gi}
+        limits:   {cpu: "16", memory: 16Gi}
+  volumes:
+    - name: work
+      persistentVolumeClaim: {claimName: bench-rwx}
+    - name: build
+      emptyDir: {}

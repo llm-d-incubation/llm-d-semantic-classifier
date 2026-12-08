@@ -1,0 +1,68 @@
+[
+  {
+    "input_chars": 60,
+    "p50_ms": 4.340457,
+    "p90_ms": 4.965726999999999,
+    "p99_ms": 5.407303,
+    "mean_ms": 4.414969481770834,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  },
+  {
+    "input_chars": 250,
+    "p50_ms": 8.438853,
+    "p90_ms": 9.297503,
+    "p99_ms": 10.054457,
+    "mean_ms": 8.529759343749998,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  },
+  {
+    "input_chars": 1000,
+    "p50_ms": 29.301271,
+    "p90_ms": 32.828196,
+    "p99_ms": 42.031446,
+    "mean_ms": 29.84453182812501,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  },
+  {
+    "input_chars": 2000,
+    "p50_ms": 31.531278000000004,
+    "p90_ms": 35.277006,
+    "p99_ms": 47.458414,
+    "mean_ms": 32.78689292708331,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  },
+  {
+    "input_chars": 8000,
+    "p50_ms": 31.907987,
+    "p90_ms": 33.995163000000005,
+    "p99_ms": 42.276869000000005,
+    "mean_ms": 32.57830605989581,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  },
+  {
+    "input_chars": 13000,
+    "p50_ms": 32.423408,
+    "p90_ms": 34.00231,
+    "p99_ms": 34.807071,
+    "mean_ms": 32.77383910156252,
+    "completed": 384,
+    "errors": 0,
+    "engine_model_dir": "/work/onnx-models/cost-int8",
+    "nonce_overhead_chars": 25
+  }
+]
