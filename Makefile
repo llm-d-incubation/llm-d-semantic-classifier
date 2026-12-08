@@ -40,10 +40,17 @@ clean:
 # Test
 # -------------------------------------------------------------------
 
-test: test-unit
+test: test-unit test-fetch-model
 
 test-unit:
 	cargo test --workspace --all-features --locked $(_NOCAPTURE)
+
+# Issue #5: a present artifact must match its recorded source. Shell rather than
+# a Rust test because what is under test IS hack/fetch-model, a shell script.
+# Arrived as ./hack/verify in PR #34; that script no longer exists, so the step
+# lives here instead of being dropped with it.
+test-fetch-model:
+	./tests/fetch_model.sh
 
 # -------------------------------------------------------------------
 # Quality
