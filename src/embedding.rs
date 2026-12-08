@@ -129,6 +129,23 @@ impl EmbeddingContract {
 /// A resident embedder: the real Candle forward over the pinned sensitivity
 /// BERT model, tokenized by the resident [`Tokenizer`].
 ///
+/// Whether `LLM_D_SC_DISABLE_ONNX` actually asks for ONNX to be off.
+///
+/// Reads the VALUE, not merely the variable's existence. A Kubernetes manifest
+/// routinely sets `value: ""` to mean "unset", and `DISABLE=0` plainly means
+/// "not disabled" to anyone reading it -- but an existence check turns both of
+/// those into "disabled", which silently serves candle from an arm that
+/// believes it is measuring ONNX.
+fn onnx_disabled() -> bool {
+    match std::env::var("LLM_D_SC_DISABLE_ONNX") {
+        Err(_) => false,
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v.is_empty() || v == "0" || v == "false" || v == "no")
+        }
+    }
+}
+
 /// The `rope_scaling.rope_type` a config declares, if any.
 ///
 /// Read directly rather than through the backbone config, because the whole
@@ -392,7 +409,7 @@ impl Embedder {
                     .find(|p| p.exists())
             });
             match onnx_path {
-                Some(p) if std::env::var("LLM_D_SC_DISABLE_ONNX").is_err() => {
+                Some(p) if !onnx_disabled() => {
                     // One session per inference worker: ONNX Runtime's `Run` is
                     // not thread safe, so a shared session would serialise every
                     // forward and cap throughput at 1/latency regardless of pool

@@ -310,6 +310,17 @@ pub struct OnnxBackbone {
     pool: Vec<Mutex<Option<Session>>>,
     /// Everything needed to build a session later.
     spec: SessionSpec,
+    /// Serialises session CONSTRUCTION (not use).
+    ///
+    /// Lazy creation moves a large cost out of startup -- and straight into the
+    /// first burst of traffic. With one session per worker, a cold pool means
+    /// every worker finds an empty slot at once and they all build
+    /// simultaneously: 16 concurrent ONNX session builds saturated a 16-CPU
+    /// limit hard enough that the accept loop starved and the readiness probe
+    /// timed out while the process sat there listening. Building one at a time
+    /// keeps the memory win without the thundering herd; the Nth request waits
+    /// for one build, not sixteen.
+    build_lock: Mutex<()>,
     /// Last-use timestamp per slot, as seconds since `origin`.
     ///
     /// Lazy creation solved the cold half of the problem: a replica sized for
@@ -396,6 +407,7 @@ impl OnnxBackbone {
         Ok(Self {
             pool,
             spec,
+            build_lock: Mutex::new(()),
             last_used,
             origin: Instant::now(),
             idle_ttl: tuning.idle_ttl_secs.map(Duration::from_secs),
@@ -548,6 +560,10 @@ impl OnnxBackbone {
         // actually reached.
         self.last_used[taken].store(self.origin.elapsed().as_secs(), Ordering::Relaxed);
         if slot.is_none() {
+            let _guard = self
+                .build_lock
+                .lock()
+                .map_err(|_| OnnxError::Run("build lock poisoned".into()))?;
             *slot = Some(self.spec.build()?);
         }
         let session = slot
@@ -636,6 +652,10 @@ impl OnnxBackbone {
         // actually reached.
         self.last_used[taken].store(self.origin.elapsed().as_secs(), Ordering::Relaxed);
         if slot.is_none() {
+            let _guard = self
+                .build_lock
+                .lock()
+                .map_err(|_| OnnxError::Run("build lock poisoned".into()))?;
             *slot = Some(self.spec.build()?);
         }
         let session = slot

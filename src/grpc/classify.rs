@@ -469,7 +469,18 @@ impl ClassifyServer {
         R: crate::classify::ClassifierRuntime + Send + Sync + 'static,
     {
         let addr_str = addr.as_ref();
+        // Multi-thread, but ONE worker. The default spawns a worker per CPU
+        // per client: on a 32-core node a caller holding 64 clients -- a load
+        // driver, or a fan-out gateway filter -- spawns ~2,048 threads and dies
+        // with `failed to spawn thread: Resource temporarily unavailable`.
+        //
+        // It must stay MULTI-thread, though. tonic drives the HTTP/2
+        // connection on a background task; under a current-thread runtime that
+        // task is only polled inside `block_on`, so the channel stalls and
+        // every request hangs. One worker thread is the smallest setting that
+        // still gives the connection somewhere to run.
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(io::Error::other)?;
@@ -597,7 +608,18 @@ impl ClassifyClient {
     /// Connect to the server at `addr` and keep the resulting channel persistent.
     pub fn connect(addr: impl AsRef<str>) -> io::Result<ClassifyClient> {
         let addr_str = addr.as_ref();
+        // Multi-thread, but ONE worker. The default spawns a worker per CPU
+        // per client: on a 32-core node a caller holding 64 clients -- a load
+        // driver, or a fan-out gateway filter -- spawns ~2,048 threads and dies
+        // with `failed to spawn thread: Resource temporarily unavailable`.
+        //
+        // It must stay MULTI-thread, though. tonic drives the HTTP/2
+        // connection on a background task; under a current-thread runtime that
+        // task is only polled inside `block_on`, so the channel stalls and
+        // every request hangs. One worker thread is the smallest setting that
+        // still gives the connection somewhere to run.
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(io::Error::other)?;
