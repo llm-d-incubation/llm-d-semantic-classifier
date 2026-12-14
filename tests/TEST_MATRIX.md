@@ -46,7 +46,7 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | U-061 | pooling output matches trusted reference tolerance | 0.1 |
 | U-062 | embedding dimension matches model contract | 0.1 |
 | U-063 | embedding normalization matches classifier definition | 0.1 |
-| U-064 | prototype/anchor ranking deterministic | 0.1 |
+| U-064 | prototype/anchor/head ranking deterministic and covers every class | 0.1 |
 | U-065 | deterministic tie rule for top-k | 0.1 |
 | U-066 | max-length truncation deterministic | 0.1 |
 | U-067 | golden fixture output matches reference | 0.1 |

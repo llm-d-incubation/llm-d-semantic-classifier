@@ -9,15 +9,20 @@ A classifier is a fine-tuned sentence-embedding model plus a **classifier defini
 a JSON document naming the labels and giving a handful of example texts (**anchors**)
 per label.
 
-At load time the resident model embeds every anchor once. At request time it embeds the
-input and scores each label by the **mean cosine similarity of that label's top-k
-nearest anchors** (k defaults to 3). The labels are returned ranked, highest first.
+At load time the resident model embeds every anchor once. For embedding-only
+artifacts, each request scores every label by the **mean cosine similarity of that
+label's top-k nearest anchors** (k defaults to 3). The labels are returned ranked,
+highest first. `top_k` selects anchors per label; it does not limit returned labels.
+
+When the artifact ships a usable trained classification head, its softmax
+probabilities over all head classes take precedence over anchor scores. These
+classes are also returned ranked, highest first, without a `top_k` cap.
 
 ```
 input text ──embed──► vector ──cosine──► anchors per label ──top-k mean──► ranked labels
 ```
 
-There is no classification head. That is deliberate:
+The anchor path supports embedding-only artifacts:
 
 - **The taxonomy is replaceable without retraining.** Adding a label, or changing what a
   label means, is an edit to a JSON file. A softmax head would require a new training run

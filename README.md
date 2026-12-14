@@ -142,10 +142,13 @@ never routes traffic to a cold instance.
 to your own definition, and the model directory must match the classifier it was
 calibrated against. See [docs/classifiers.md](docs/classifiers.md).
 
-Scores are cosine similarities against labelled anchors, not probabilities. They
-are comparable WITHIN one response, which is what makes the margin between the
-top two labels meaningful, but they are not calibrated across models or
-taxonomies and should not be read as confidence in a statistical sense.
+Scores depend on the artifact: embedding-only models return cosine similarities
+against labelled anchors; models with a usable trained classification head return
+softmax probabilities over all head classes. Both paths return every class,
+ranked highest first. `top_k` controls the number of nearest anchors averaged per
+label, not the number of returned classes. Scores are not necessarily calibrated
+across models or taxonomies; a softmax probability alone does not establish
+statistical confidence.
 
 **Optional: semantic result cache.** Off by default, and not even compiled into
 the default build. The built-in exact-match cache only reuses a label for the
