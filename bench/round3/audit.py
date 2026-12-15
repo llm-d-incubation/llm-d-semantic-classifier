@@ -16,7 +16,7 @@ def audit(src):
     rows=[]
     for p in sorted(glob.glob(os.path.join(src,"json","*.json"))):
         try: rows.append(json.load(open(p)))
-        except Exception as e: print(f"UNPARSEABLE {p}: {e}")
+        except Exception as e: print(f"UNPARSABLE {p}: {e}")
     issues=defaultdict(list)
 
     for r in rows:
