@@ -347,52 +347,97 @@ impl SharedCache {
         key: CacheKey,
         forward: impl FnOnce() -> Result<ClassificationResult, ClassifyError>,
     ) -> (Result<ClassificationResult, ClassifyError>, CachePath) {
-        // Fast path: serve an already-cached result.
-        {
-            let inner = self.inner.lock().unwrap();
-            if let Some(cached) = inner.cached_value(&key) {
-                return (Ok(cached), CachePath::Hit);
-            }
+        // Keep the single-request hit path allocation-free. Reservation below
+        // checks again under the flight lock if this initial lookup misses.
+        if let Some(hit) = self.inner.lock().unwrap().cached_value(&key) {
+            return (Ok(hit), CachePath::Hit);
         }
-        // Single-flight: if another thread is already forwarding this key, wait
-        // for and read its shared result instead of forwarding again.
-        let wait_slot = {
-            let mut in_flight = self.in_flight.lock().unwrap();
-            match in_flight.get(&key) {
-                Some(slot) => Some(Arc::clone(slot)),
-                None => {
-                    let slot = Arc::new(InFlight {
-                        result: Mutex::new(None),
-                        condvar: Condvar::new(),
-                    });
-                    in_flight.insert(key.clone(), Arc::clone(&slot));
-                    None
+        self.classify_batch(vec![key], |_| vec![forward()])
+            .pop()
+            .expect("one cache key produces one result")
+    }
+
+    /// Reserve all keys before computing distinct misses. Own forwards finish
+    /// before waiting on another worker, so overlapping batches cannot deadlock.
+    /// The callback receives indices of the designated forwarders in `keys`.
+    pub(crate) fn classify_batch(
+        &self,
+        keys: Vec<CacheKey>,
+        forward: impl FnOnce(&[usize]) -> Vec<Result<ClassificationResult, ClassifyError>>,
+    ) -> Vec<(Result<ClassificationResult, ClassifyError>, CachePath)> {
+        enum Reservation {
+            Hit(ClassificationResult),
+            Lead(CacheKey, Arc<InFlight>),
+            Follow(Arc<InFlight>),
+        }
+        let reservations: Vec<_> = {
+            // Lock order is always flight table -> exact cache. Reserving keys
+            // and checking cache under both locks closes the hit/reserve race.
+            let mut flights = self.in_flight.lock().unwrap();
+            let inner = self.inner.lock().unwrap();
+            keys.into_iter()
+                .map(|key| {
+                    if let Some(hit) = inner.cached_value(&key) {
+                        Reservation::Hit(hit)
+                    } else if let Some(slot) = flights.get(&key) {
+                        Reservation::Follow(slot.clone())
+                    } else {
+                        let slot = Arc::new(InFlight {
+                            result: Mutex::new(None),
+                            condvar: Condvar::new(),
+                        });
+                        flights.insert(key.clone(), slot.clone());
+                        Reservation::Lead(key, slot)
+                    }
+                })
+                .collect()
+        };
+        let leaders: Vec<_> = reservations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| matches!(r, Reservation::Lead(..)).then_some(i))
+            .collect();
+        if !leaders.is_empty() {
+            let results = forward(&leaders);
+            let valid = results.len() == leaders.len();
+            let mut results = results.into_iter();
+            for i in leaders {
+                let result = if valid {
+                    results.next().unwrap()
+                } else {
+                    Err(ClassifyError::Unavailable(
+                        "batch runtime returned wrong result count".into(),
+                    ))
+                };
+                if let Reservation::Lead(key, slot) = &reservations[i] {
+                    let mut flights = self.in_flight.lock().unwrap();
+                    if let Ok(value) = &result {
+                        self.inner
+                            .lock()
+                            .unwrap()
+                            .store_after_forward(key.clone(), value.clone());
+                    }
+                    *slot.result.lock().unwrap() = Some(result);
+                    flights.remove(key);
+                    slot.condvar.notify_all();
                 }
             }
-        };
-        if let Some(slot) = wait_slot {
-            let mut result = slot.result.lock().unwrap();
-            while result.is_none() {
-                result = slot.condvar.wait(result).unwrap();
-            }
-            return (result.clone().unwrap(), CachePath::Coalesced);
         }
-        // We are the designated forwarder: run the forward exactly once.
-        let result = forward();
-        if let Ok(result) = &result {
-            let mut inner = self.inner.lock().unwrap();
-            inner.store_after_forward(key.clone(), result.clone());
-        }
-        // Publish the result to the waiting callers and remove the in-flight slot.
-        let slot = {
-            let mut in_flight = self.in_flight.lock().unwrap();
-            in_flight.remove(&key).unwrap()
-        };
-        let mut result_guard = slot.result.lock().unwrap();
-        *result_guard = Some(result.clone());
-        drop(result_guard);
-        slot.condvar.notify_all();
-        (result, CachePath::Miss)
+        reservations
+            .into_iter()
+            .map(|r| {
+                let (slot, path) = match r {
+                    Reservation::Hit(hit) => return (Ok(hit), CachePath::Hit),
+                    Reservation::Lead(_, slot) => (slot, CachePath::Miss),
+                    Reservation::Follow(slot) => (slot, CachePath::Coalesced),
+                };
+                let mut result = slot.result.lock().unwrap();
+                while result.is_none() {
+                    result = slot.condvar.wait(result).unwrap();
+                }
+                (result.clone().unwrap(), path)
+            })
+            .collect()
     }
 
     /// Number of times the tokenizer/model forward was invoked (all threads).
