@@ -44,6 +44,20 @@ pub struct QueueFull;
 /// Environment variable overriding the executor worker width.
 pub const WORKERS_ENV: &str = "LLM_D_SC_INFERENCE_WORKERS";
 
+/// Maximum queued requests collected per forward. One disables batching.
+/// Opt-in until representative performance evidence supports a new default.
+pub const BATCH_SIZE_ENV: &str = "LLM_D_SC_INFERENCE_BATCH_SIZE";
+
+/// The tensor batch is bounded independently of admission and worker width.
+/// Cap at 32 even if an operator supplies an arbitrarily large value.
+pub fn default_batch_size() -> usize {
+    std::env::var(BATCH_SIZE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 32)
+}
+
 /// The default number of executor threads.
 ///
 /// This default is a LATENCY choice, not a throughput knee. Measured on the
@@ -121,7 +135,21 @@ impl<R: ClassifierRuntime + Send + Sync + 'static> InferenceExecutor<R> {
     /// job off before the forward means the lock is never held across
     /// `classify`.
     pub fn spawn_with_workers(service: R, metrics: Metrics, bound: usize, workers: usize) -> Self {
+        Self::spawn_with_batch_size(service, metrics, bound, workers, default_batch_size())
+    }
+
+    /// Spawn with an explicit maximum batch size (clamped to 1..=32).
+    /// Workers block only for the first request and then drain already queued
+    /// work with try_recv. There is no timer or wait for companions.
+    pub fn spawn_with_batch_size(
+        service: R,
+        metrics: Metrics,
+        bound: usize,
+        workers: usize,
+        batch_size: usize,
+    ) -> Self {
         let workers = workers.max(1);
+        let batch_size = batch_size.clamp(1, 32);
         let service = Arc::new(service);
         let permits = Arc::new(Semaphore::new(bound));
         let current = Arc::new(AtomicUsize::new(0));
@@ -147,48 +175,77 @@ impl<R: ClassifierRuntime + Send + Sync + 'static> InferenceExecutor<R> {
                                 // forward runs; otherwise the pool would
                                 // serialise on the mutex and the extra workers
                                 // would buy nothing.
-                                let job = {
+                                let jobs = {
                                     let mut guard = match rx.lock() {
                                         Ok(g) => g,
                                         Err(_) => return,
                                     };
-                                    guard.blocking_recv()
-                                };
-                                let Some(job) = job else { return };
-                                let expired = job
-                                    .deadline
-                                    .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-                                // The handler owns the oneshot receiver. If it
-                                // was cancelled (for example because the
-                                // caller disconnected or its gRPC timeout
-                                // elapsed), there is no useful result to send.
-                                // Drop the queued job before invoking the
-                                // classifier so cancelled work does not spend
-                                // model time. Dropping the job also releases
-                                // its admission permit.
-                                if job.respond.is_closed() {
-                                    current.fetch_sub(1, Ordering::SeqCst);
-                                    if expired {
-                                        metrics.record_queued_expired();
-                                    } else {
-                                        metrics.record_queued_cancelled();
+                                    let Some(first) = guard.blocking_recv() else {
+                                        return;
+                                    };
+                                    let mut jobs = vec![first];
+                                    while jobs.len() < batch_size {
+                                        match guard.try_recv() {
+                                            Ok(job) => jobs.push(job),
+                                            Err(_) => break,
+                                        }
                                     }
-                                    drop(job);
+                                    jobs
+                                };
+                                let mut active = Vec::new();
+                                for job in jobs {
+                                    let expired = job
+                                        .deadline
+                                        .is_some_and(|d| std::time::Instant::now() >= d);
+                                    if job.respond.is_closed() {
+                                        if expired {
+                                            metrics.record_queued_expired();
+                                        } else {
+                                            metrics.record_queued_cancelled();
+                                        }
+                                        current.fetch_sub(1, Ordering::SeqCst);
+                                    } else if expired {
+                                        metrics.record_queued_expired();
+                                        let _ =
+                                            job.respond.send(Err(ClassifyError::RequestExpired));
+                                        current.fetch_sub(1, Ordering::SeqCst);
+                                    } else {
+                                        metrics.record_stage(
+                                            LatencyStage::Queue,
+                                            job.queued_at.elapsed(),
+                                        );
+                                        active.push(job);
+                                    }
+                                }
+                                if active.is_empty() {
                                     continue;
                                 }
-                                if expired {
+                                // Retain permits and response channels through completion.
+                                // Preserve the existing low-load path, avoiding batch
+                                // preparation when no companion was already queued.
+                                let results = if active.len() == 1 {
+                                    vec![service.classify(active[0].input.clone())]
+                                } else {
+                                    let inputs =
+                                        active.iter().map(|job| job.input.clone()).collect();
+                                    service.classify_batch(inputs)
+                                };
+                                let valid = results.len() == active.len();
+                                let mut results = results.into_iter();
+                                for job in active {
+                                    let result = if valid {
+                                        results.next().unwrap()
+                                    } else {
+                                        Err(ClassifyError::Unavailable(
+                                            "batch runtime returned wrong result count".into(),
+                                        ))
+                                    };
+                                    // Release admission before waking the receiver, allowing
+                                    // its next request to reuse the completed job's slot.
                                     current.fetch_sub(1, Ordering::SeqCst);
-                                    metrics.record_queued_expired();
-                                    let _ = job.respond.send(Err(ClassifyError::RequestExpired));
-                                    continue;
+                                    drop(job._permit);
+                                    let _ = job.respond.send(result);
                                 }
-                                metrics.record_stage(LatencyStage::Queue, job.queued_at.elapsed());
-                                let result = service.classify(job.input);
-                                let _ = job.respond.send(result);
-                                // `job._permit` is dropped here (releasing the
-                                // bound), and the admitted count is decremented
-                                // once the job completes.
-                                current.fetch_sub(1, Ordering::SeqCst);
                             }
                         }
                     })

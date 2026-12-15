@@ -67,6 +67,9 @@ impl std::fmt::Display for EmbeddingError {
 
 impl std::error::Error for EmbeddingError {}
 
+/// One encoder output: normalized embedding and optional raw head logits.
+pub type EmbeddingWithLogits = (Vec<f32>, Option<Vec<f32>>);
+
 /// The embedding dimension contract declared by the resident pooling config.
 ///
 /// Loads `word_embedding_dimension` from a ModelCar `1_Pooling/config.json` so
@@ -433,10 +436,7 @@ impl Embedder {
     /// One forward, two outputs. Running the encoder again to get logits would
     /// double the cost of the single most expensive stage in the service -- the
     /// model forward is 99.4% of request latency (S-080).
-    pub fn embed_and_classify(
-        &self,
-        ids: Vec<u32>,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), EmbeddingError> {
+    pub fn embed_and_classify(&self, ids: Vec<u32>) -> Result<EmbeddingWithLogits, EmbeddingError> {
         let seq_len = ids.len();
         let device = self.model.device();
         let input_ids =
@@ -452,6 +452,55 @@ impl Embedder {
             None => None,
         };
         Ok((embedding, logits))
+    }
+
+    /// Run one encoder forward for a batch of tokenized inputs. Right padding
+    /// is masked in both attention and pooling; head outputs retain row order.
+    /// Padding uses an existing valid token ID whose value is masked out.
+    pub fn embed_and_classify_batch(
+        &self,
+        inputs: Vec<Vec<u32>>,
+    ) -> Result<Vec<EmbeddingWithLogits>, EmbeddingError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if inputs.len() == 1 {
+            return self
+                .embed_and_classify(inputs.into_iter().next().unwrap())
+                .map(|r| vec![r]);
+        }
+        let batch = inputs.len();
+        let width = inputs.iter().map(Vec::len).max().unwrap();
+        if inputs.iter().any(Vec::is_empty) {
+            return Err(EmbeddingError::MissingField("nonempty token sequence"));
+        }
+        let mut ids = Vec::with_capacity(batch * width);
+        let mut masks = Vec::with_capacity(batch * width);
+        for row in &inputs {
+            ids.extend_from_slice(row);
+            ids.extend(std::iter::repeat_n(row[0], width - row.len()));
+            masks.extend(std::iter::repeat_n(1u32, row.len()));
+            masks.extend(std::iter::repeat_n(0u32, width - row.len()));
+        }
+        let device = self.model.device();
+        let ids = Tensor::from_vec(ids, (batch, width), device).map_err(EmbeddingError::Candle)?;
+        let mask =
+            Tensor::from_vec(masks, (batch, width), device).map_err(EmbeddingError::Candle)?;
+        let sequence = self.model.forward(&ids, &mask)?;
+        // Pool and normalize each row using the exact single-input routine.
+        let mut output = Vec::with_capacity(batch);
+        for i in 0..batch {
+            let hidden = sequence.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let row_mask = mask.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let row_ids = ids.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let vector = pool_and_normalize(&hidden, &row_mask)?;
+            let logits = match &self.head {
+                Some(head) => Some(head.logits(&self.model, &row_ids, &row_mask, &hidden)?),
+                None => None,
+            };
+            output.push((vector, logits));
+        }
+        Ok(output)
     }
 
     /// Embed `text`: tokenize, run the model forward, and mean-pool the

@@ -290,6 +290,15 @@ a separate OCI artifact.
    tokenize → transformer → pooling → normalize → rank
 ```
 
+**Optional: queued inference batching.** Set `LLM_D_SC_INFERENCE_BATCH_SIZE=8`
+to let each inference worker collect up to eight requests already waiting in the
+bounded queue (supported range 1–32, default 1). Workers never wait for a batch
+to fill. Exact hits and duplicate misses are removed before the masked Candle
+forward. Admission remains bounded per request. Mixed input lengths can waste
+padding work, so measure your workload before enabling; see the
+[batching benchmark](specs/0.21-performance/batching/README.md). Set the value to
+`1` to disable batching.
+
 An optional semantic (L2) cache tier can sit behind the exact-result cache: on a
 miss, once the prompt is embedded, a similar-enough prior prompt returns its
 stored label instead of reaching the classifier runtime. It is off by default;

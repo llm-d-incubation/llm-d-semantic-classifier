@@ -202,6 +202,24 @@ pub trait ClassifierRuntime {
     /// lookup never repeats it.
     fn embed(&self, input: &ClassificationInput) -> Result<Embedding, ClassifyError>;
 
+    /// Embed independent inputs, returning one outcome per input in order.
+    /// Backends without a batch implementation retain their serial behavior.
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        inputs.iter().map(|input| self.embed(input)).collect()
+    }
+
+    /// Classify independent requests. The executor calls this only for work
+    /// already queued; implementations must preserve cardinality and order.
+    fn classify_batch(
+        &self,
+        inputs: Vec<ClassificationInput>,
+    ) -> Vec<Result<ClassificationResult, ClassifyError>> {
+        inputs
+            .into_iter()
+            .map(|input| self.classify(input))
+            .collect()
+    }
+
     /// Rank a previously-computed `embedding` into typed semantic evidence.
     fn rank(
         &self,
@@ -427,6 +445,11 @@ where
         self.runtime.embed(input)
     }
 
+    /// Delegates batching to the raw backend, just as `embed` does.
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        self.runtime.embed_batch(inputs)
+    }
+
     /// Delegates to the wrapped runtime's `rank`.
     fn rank(
         &self,
@@ -434,6 +457,89 @@ where
         input: &ClassificationInput,
     ) -> Result<ClassificationResult, ClassifyError> {
         self.runtime.rank(embedding, input)
+    }
+
+    fn classify_batch(
+        &self,
+        inputs: Vec<ClassificationInput>,
+    ) -> Vec<Result<ClassificationResult, ClassifyError>> {
+        let meta = self.runtime.metadata();
+        let tag = identity_tag(meta.cache_identity());
+        let mut output = vec![None; inputs.len()];
+        let mut live = Vec::new();
+        let mut indices = Vec::new();
+        let mut keys = Vec::new();
+        for (i, mut input) in inputs.into_iter().enumerate() {
+            if input.context_completeness == ContextCompleteness::Delta {
+                output[i] = Some(Ok(insufficient_context_abstention(meta.clone())));
+                continue;
+            }
+            input.text = input.text.trim().to_string();
+            let (c, m, t, x, digest) = meta.cache_identity();
+            keys.push(CacheKey::new_with_artifact_digest(
+                c,
+                m,
+                t,
+                x,
+                &input.text,
+                digest,
+            ));
+            indices.push(i);
+            live.push(input);
+        }
+        let cached = self.cache.classify_batch(keys, |leaders| {
+            let mut outcomes = vec![None; leaders.len()];
+            let mut misses = Vec::new();
+            let mut miss_indices = Vec::new();
+            for (j, &i) in leaders.iter().enumerate() {
+                let sig = crate::prefilter::signature(&live[i].text);
+                if let Some(hit) = self.prefilter.lookup(&sig, &tag) {
+                    outcomes[j] = Some(Ok(hit));
+                } else {
+                    misses.push(live[i].clone());
+                    miss_indices.push(j);
+                }
+            }
+            if !misses.is_empty() {
+                let embeddings = self.runtime.embed_batch(&misses);
+                if embeddings.len() != misses.len() {
+                    for j in miss_indices {
+                        outcomes[j] = Some(Err(ClassifyError::Unavailable(
+                            "batch runtime returned wrong embedding count".into(),
+                        )));
+                    }
+                } else {
+                    for ((input, embedding), j) in misses.iter().zip(embeddings).zip(miss_indices) {
+                        outcomes[j] = Some(embedding.and_then(|embedding| {
+                            if let Some(hit) = self.semantic.lookup(&embedding, &tag) {
+                                return Ok(hit);
+                            }
+                            let result = self.runtime.rank(&embedding, input)?;
+                            self.semantic.insert(&embedding, &result, &tag);
+                            let sig = crate::prefilter::signature(&input.text);
+                            self.prefilter.insert(&sig, &result, &tag);
+                            Ok(result)
+                        }));
+                    }
+                }
+            }
+            outcomes
+                .into_iter()
+                .map(|r| r.expect("every leader has an outcome"))
+                .collect()
+        });
+        for (i, (result, path)) in indices.into_iter().zip(cached) {
+            match path {
+                CachePath::Hit => self.metrics.record_cache_hit(),
+                CachePath::Miss => self.metrics.record_cache_miss(),
+                CachePath::Coalesced => self.metrics.record_cache_coalesced(),
+            }
+            output[i] = Some(result);
+        }
+        output
+            .into_iter()
+            .map(|r| r.expect("every input has an outcome"))
+            .collect()
     }
 
     /// Classify `input` through the shared core: versioned cache -> single-flight
@@ -762,6 +868,53 @@ impl ClassifierRuntime for CandleClassifier {
         self.metrics
             .record_stage(LatencyStage::Forward, forward_start.elapsed());
         Ok(Embedding::with_logits(vector, logits))
+    }
+
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        if inputs.len() <= 1 {
+            return inputs.iter().map(|input| self.embed(input)).collect();
+        }
+        let mut output = vec![None; inputs.len()];
+        let mut ids = Vec::new();
+        let mut indices = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            let start = std::time::Instant::now();
+            self.tokenizer_calls.fetch_add(1, Ordering::SeqCst);
+            let tokens = self.embedder.tokenize(input.text.trim());
+            self.metrics
+                .record_stage(LatencyStage::Tokenize, start.elapsed());
+            match tokens {
+                Ok(tokens) => {
+                    ids.push(tokens);
+                    indices.push(i);
+                }
+                Err(error) => output[i] = Some(Err(ClassifyError::Embedding(error.to_string()))),
+            }
+        }
+        if !ids.is_empty() {
+            let start = std::time::Instant::now();
+            self.forward_calls.fetch_add(1, Ordering::SeqCst);
+            let result = self.embedder.embed_and_classify_batch(ids);
+            let elapsed = start.elapsed();
+            match result {
+                Ok(embeddings) => {
+                    for (i, (vector, logits)) in indices.into_iter().zip(embeddings) {
+                        self.metrics.record_stage(LatencyStage::Forward, elapsed);
+                        output[i] = Some(Ok(Embedding::with_logits(vector, logits)));
+                    }
+                }
+                Err(error) => {
+                    for i in indices {
+                        self.metrics.record_stage(LatencyStage::Forward, elapsed);
+                        output[i] = Some(Err(ClassifyError::Embedding(error.to_string())));
+                    }
+                }
+            }
+        }
+        output
+            .into_iter()
+            .map(|r| r.expect("every input has an outcome"))
+            .collect()
     }
 
     /// Rank a previously-computed embedding against the resident taxonomy (or
