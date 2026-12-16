@@ -31,6 +31,20 @@ Confusion for the best arm (rows = truth, columns = predicted):
 | **COMPLEX** | 0 | 2 | 18 | 0 |
 | **REASONING** | 0 | 0 | 0 | 20 |
 
+### Interpreting complexity
+
+In the best arm on these 80 held-out prompts, `SIMPLE` was correct on
+20/20 examples and `REASONING` on 20/20.
+There were 2 errors overall: 2 `COMPLEX -> MEDIUM`,
+0 `MEDIUM -> COMPLEX`, and 0 involving other label pairs.
+
+These counts describe this small evaluation set, not accuracy on arbitrary traffic.
+The labels are coarse semantic signals; they do not estimate whether a particular
+candidate model will answer correctly. Difficulty depends on the candidate's
+capabilities, which this evaluation does not vary. Candidate-aware scoring remains
+open in [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18);
+model selection belongs to the gateway.
+
 ## cost
 
 | Arm | n | Accuracy | Macro F1 | Boundary cases | p50 | p99 |
