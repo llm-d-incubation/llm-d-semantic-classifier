@@ -22,6 +22,8 @@ WORKDIR /src
 
 # Layer 1: copy manifests so dependency compilation is cacheable.
 COPY Cargo.toml Cargo.lock ./
+# The Cargo override must be present even during the dependency-cache build.
+COPY vendor/candle-core ./vendor/candle-core
 RUN mkdir -p src/bin \
  && echo 'fn main() {}' > src/lib.rs \
  && echo 'fn main() {}' > src/bin/server.rs \

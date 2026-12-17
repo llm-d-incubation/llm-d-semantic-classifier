@@ -84,3 +84,7 @@ panic = "abort"
 incremental = false
 debug = false
 strip = "symbols"
+
+# Temporary upstream MSRV fix for x86_64; provenance/removal: vendor/README.md.
+[patch.crates-io]
+candle-core = { path = "vendor/candle-core" }
