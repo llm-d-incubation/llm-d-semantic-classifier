@@ -17,7 +17,7 @@ acceptance criterion, every required test ID, and its execution status.
 
 | Gap | Impact | Phase |
 | --- | --- | --- |
-| Abstention is never emitted | `ABSTAIN` is defined in the wire contract so callers can handle it from the start and it never becomes a breaking addition, but the serving path returns `OK` or an explicit error. Deciding when insufficient context warrants abstaining, and proving it, is open work | 0.22 |
+| Insufficient context is not inferred automatically | `ABSTAIN` is emitted when a gateway explicitly marks context as delta-only. The service does not yet infer insufficient context from text, and it has no optional session feature cache to recover it | 0.22 |
 | Scores are similarities, not calibrated probabilities | ranked scores are cosine similarities against labelled anchors. They are comparable within one response, which makes the margin between the top two meaningful, but not across models or taxonomies, and should not be read as statistical confidence | 0.21 |
 | Result cache eviction is FIFO | the cache is bounded (50k entries) so memory is finite, but eviction is insertion-order rather than least-recently-used. FIFO was chosen because it bounds memory at one push and one pop per insert, while LRU needs recency bookkeeping on every hit and a hit is 632 nanoseconds | 0.22 |
 
@@ -38,7 +38,6 @@ acceptance criterion, every required test ID, and its execution status.
 | Executor width is not auto-tuned | the executor now runs a real worker pool (default 4, `LLM_D_SC_INFERENCE_WORKERS`), but the best width for a given host and quantisation is not discovered automatically | 0.2 |
 | No per-request deadlines or cancellation | a queued request cannot be abandoned when the caller has already given up | 0.2 |
 | No graceful drain | shutdown does not stop admission and drain in-flight work in a defined order | 0.2 |
-| No health-checking endpoint | readiness is internal state; an orchestrator cannot probe it over gRPC or HTTP | 0.3 |
 
 ## Observability
 
@@ -51,7 +50,7 @@ acceptance criterion, every required test ID, and its execution status.
 
 | Gap | Impact | Phase |
 | --- | --- | --- |
-| No cluster evidence | sidecar and Service round trips, same-node versus cross-node placement, disconnected artifact start, restricted security context, and restart behaviour are unmeasured | 0.3 |
+| Same-node versus cross-node placement | remains unmeasured; the other cluster checks are covered by [`hack/cluster-evidence`](../hack/cluster-evidence) | 0.3 |
 | Benchmarks are single-environment | all published numbers come from one contributor's homelab and have not been independently reproduced. See [performance.md](performance.md) | ongoing |
 | Behaviour under pod CPU limits unknown | published numbers are from an unconstrained host and will not transfer directly | 0.21 |
 
