@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! The runtime must describe itself, and everything that needs its identity must
 //! ask (U-110..U-113, I-095).
 //!

@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! AC-013 proving test (integration): restart + complete context recomputes correctly.
 //!
 //! This slice selects I-045 (restart + full context recomputes correctly) for

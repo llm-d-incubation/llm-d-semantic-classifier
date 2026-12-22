@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! AC-014 proving tests: default telemetry contains no raw prompt/session text.
 //!
 //! AC-014 requires the service's default telemetry (logs, metrics, trace

@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Process-level check that the production shutdown signal path handles SIGTERM.
 
 #![cfg(unix)]

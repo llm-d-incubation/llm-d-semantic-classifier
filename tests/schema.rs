@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! U-010 (AC-010): deterministic SCHEMA test.
 //!
 //! The classify response schema must contain NO final route/endpoint/target

@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Standard health-checking protocol tests.
 //!
 //! These close the tracked 0.3 gap "no health-checking endpoint": an

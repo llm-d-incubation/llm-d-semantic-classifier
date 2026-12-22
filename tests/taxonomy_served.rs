@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! The SERVED path must classify against a real taxonomy (AC-004 / P0-3).
 //!
 //! Until now `CandleClassifier` loaded the real model but ranked against four

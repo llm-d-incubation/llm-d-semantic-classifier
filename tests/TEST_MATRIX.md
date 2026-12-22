@@ -129,6 +129,9 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | I-100 | source change does not invalidate the dependency build layer; manifest change does | 0.1 fix |
 | I-101 | built image contains both expected binaries, executable | 0.1 fix |
 | I-102 | built image reaches READY from a ModelCar and classifies correctly | 0.1 fix |
+| I-103 | `--no-default-features` library graph (normal + build) excludes tonic/prost/tonic-prost(-build)/axum/tokio/tokio-stream | 0.24 |
+| I-104 | embedder import set (Praxis filter) compiles against `--no-default-features` | 0.24 |
+| I-105 | default feature set still builds every server binary | 0.24 |
 | I-080 | latency decomposition metrics visible | 0.1 |
 | I-081 | overload counter increments | 0.20 |
 | I-085 | trace capture has IDs/hashes but no raw prompt | 0.1 |

@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! AC-012 proving tests (integration): queue/tokenize/forward/total latency visible.
 //!
 //! This slice selects the local deterministic metrics proving tests for AC-012:

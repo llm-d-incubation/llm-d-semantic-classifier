@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Opportunistic batching preserves the bounded per-request contract.
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};

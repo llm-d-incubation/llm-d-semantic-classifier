@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "llm-d-sc-server"
 path = "src/bin/server.rs"
+required-features = ["server"]
 
 [[bin]]
 name = "llm-d-sc-classify"
@@ -21,10 +22,12 @@ path = "src/bin/classify.rs"
 [[bin]]
 name = "llm-d-sc-gateway-probe"
 path = "src/bin/gateway-probe.rs"
+required-features = ["server"]
 
 [[bin]]
 name = "llm-d-sc-load"
 path = "src/bin/sc-load.rs"
+required-features = ["server"]
 
 # Demo playground: only built when the `playground` feature is enabled, so the
 # default build never pulls tiny_http or the Redis backend.
@@ -36,6 +39,26 @@ required-features = ["playground"]
 [[bin]]
 name = "eval-classifier"
 path = "src/bin/eval-classifier.rs"
+
+[[bin]]
+name = "bench-runner"
+path = "src/bin/bench-runner.rs"
+required-features = ["server"]
+
+[[example]]
+name = "batch_bench"
+path = "examples/batch_bench.rs"
+required-features = ["server"]
+
+[[example]]
+name = "onnx_batch"
+path = "examples/onnx_batch.rs"
+required-features = ["onnx"]
+
+[[example]]
+name = "onnx_mem"
+path = "examples/onnx_mem.rs"
+required-features = ["onnx"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -53,13 +76,16 @@ candle-core = "0.11"
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "ndarray"], optional = true }
 candle-nn = "0.11"
 candle-transformers = "0.11"
-tonic = "0.14"
-prost = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal"] }
-tokio-stream = "0.1"
-tonic-prost = "0.14"
+# Network server stack: everything below until blake3 belongs to the `server`
+# feature. An embedder building with `default-features = false` gets the
+# runtime core without any of it (specs/0.24-runtime-pluggability AC-1).
+tonic = { version = "0.14", optional = true }
+prost = { version = "0.14", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+tonic-prost = { version = "0.14", optional = true }
 blake3 = "1.8.6"
-axum = "0.8"
+axum = { version = "0.8", optional = true }
 lru = "0.12.5"
 # default-features = false drops three build-time dependencies we never use:
 # esaxx-rs (C++, only needed by the unigram TRAINER), onig (C oniguruma), and
@@ -90,7 +116,20 @@ ureq = { version = "2", default-features = false, optional = true }
 # with no onnx/model.onnx in its ModelCar never touches it and runs exactly as
 # before on candle. Turn it off with --no-default-features to drop the
 # dependency entirely.
-default = ["onnx"]
+#
+# `server` is the gRPC/HTTP serving stack and the protobuf build step. It is a
+# default so every existing build is unchanged; an embedder that only needs the
+# classifier runtime opts out with `default-features = false`.
+default = ["server", "onnx"]
+server = [
+    "dep:tonic",
+    "dep:prost",
+    "dep:tonic-prost",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:axum",
+    "dep:tonic-prost-build",
+]
 onnx = ["dep:ort"]
 # Hardware execution providers. Each needs an onnxruntime build that carries the
 # EP, so they are opt-in: enabling one here and running against a CPU-only
@@ -102,10 +141,10 @@ onnx-tensorrt = ["onnx", "ort/tensorrt"]
 redis-semantic = ["dep:redis", "dep:r2d2"]
 # Builds the interactive demo playground binary (llm-d-sc-playground): a local
 # web UI over the real classifier + semantic cache. Implies redis-semantic.
-playground = ["redis-semantic", "dep:tiny_http", "dep:ureq"]
+playground = ["server", "redis-semantic", "dep:tiny_http", "dep:ureq"]
 
 [build-dependencies]
-tonic-prost-build = "0.14"
+tonic-prost-build = { version = "0.14", optional = true }
 
 [profile.release]
 opt-level = 3

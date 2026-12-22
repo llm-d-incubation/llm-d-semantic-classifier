@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! The executor worker width must produce real PARALLELISM, not just admission.
 //!
 //! The bounded handoff (ADR-0002 / AC-008) governs how much work is ADMITTED.

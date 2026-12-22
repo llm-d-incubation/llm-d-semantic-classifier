@@ -40,7 +40,7 @@ clean:
 # Test
 # -------------------------------------------------------------------
 
-test: test-unit test-fetch-model test-placement-guard
+test: test-unit test-fetch-model test-placement-guard test-embedded-build
 
 test-unit:
 	cargo test --workspace --all-features --locked $(_NOCAPTURE)
@@ -49,6 +49,10 @@ test-unit:
 # a Rust test because what is under test IS hack/fetch-model, a shell script.
 # Arrived as ./hack/verify in PR #34; that script no longer exists, so the step
 # lives here instead of being dropped with it.
+# 0.24 AC-1: the runtime core builds without the server stack (I-103..I-105).
+test-embedded-build:
+	./tests/embedded_build.sh
+
 test-fetch-model:
 	./tests/fetch_model.sh
 

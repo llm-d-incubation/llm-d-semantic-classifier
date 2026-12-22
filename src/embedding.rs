@@ -139,6 +139,7 @@ impl EmbeddingContract {
 /// "not disabled" to anyone reading it -- but an existence check turns both of
 /// those into "disabled", which silently serves candle from an arm that
 /// believes it is measuring ONNX.
+#[cfg(feature = "onnx")]
 fn onnx_disabled() -> bool {
     match std::env::var("LLM_D_SC_DISABLE_ONNX") {
         Err(_) => false,
