@@ -826,7 +826,7 @@ impl ClassifierRuntime for CandleClassifier {
         // are legitimate artifacts, not a legacy mode.
         if let (Some(logits), Some(labels)) = (embedding.logits.as_ref(), self.embedder.labels()) {
             if logits.len() == labels.len() {
-                return self.rank_from_head(logits, labels);
+                return Self::rank_from_head(logits, labels, self.taxonomy.as_deref());
             }
             // A head whose width disagrees with its label map cannot be
             // interpreted at all: column i would name the wrong class. Fall
@@ -895,9 +895,9 @@ impl CandleClassifier {
     /// while every calibration, risk-coverage and abstention threshold computed
     /// downstream ran on nonsense. A score leaving here is a probability.
     fn rank_from_head(
-        &self,
         logits: &[f32],
         labels: &[String],
+        taxonomy: Option<&ResidentTaxonomy>,
     ) -> Result<ClassificationResult, ClassifyError> {
         let probs = crate::head::softmax(logits);
         let mut ranked: Vec<RankedSignal> = labels
@@ -916,26 +916,23 @@ impl CandleClassifier {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        if let Some(t) = self.taxonomy.as_ref() {
-            if t.top_k > 0 && ranked.len() > t.top_k {
-                ranked.truncate(t.top_k);
-            }
-        }
-        let (classifier_id, model_revision, taxonomy_revision, tokenizer_revision) =
-            match self.taxonomy.as_ref() {
-                Some(t) => (
-                    t.classifier_id.clone(),
-                    t.model_revision.clone(),
-                    t.taxonomy_revision.clone(),
-                    t.tokenizer_revision.clone(),
-                ),
-                None => (
-                    CLASSIFIER_ID.to_string(),
-                    MODEL_REVISION.to_string(),
-                    TAXONOMY_REVISION.to_string(),
-                    TOKENIZER_REVISION.to_string(),
-                ),
-            };
+        // top_k controls nearest-anchor averaging only. A head returns every
+        // class so callers receive the complete probability distribution.
+        let (classifier_id, model_revision, taxonomy_revision, tokenizer_revision) = match taxonomy
+        {
+            Some(t) => (
+                t.classifier_id.clone(),
+                t.model_revision.clone(),
+                t.taxonomy_revision.clone(),
+                t.tokenizer_revision.clone(),
+            ),
+            None => (
+                CLASSIFIER_ID.to_string(),
+                MODEL_REVISION.to_string(),
+                TAXONOMY_REVISION.to_string(),
+                TOKENIZER_REVISION.to_string(),
+            ),
+        };
         Ok(ClassificationResult {
             classifier_id,
             model_revision,
@@ -1160,6 +1157,50 @@ fn load_prototypes<P: AsRef<std::path::Path>>(path: P) -> Vec<Prototype> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U-064/U-065: head ranking covers all classes even when the anchor
+    /// neighbour count is smaller, with probabilities and deterministic ties.
+    #[test]
+    fn u064_head_ranking_preserves_all_classes_beyond_anchor_top_k() {
+        let taxonomy = ResidentTaxonomy {
+            classifier_id: "complexity".into(),
+            signal: "complexity".into(),
+            taxonomy_revision: "taxonomy-v1".into(),
+            model_revision: "model-v1".into(),
+            tokenizer_revision: "tokenizer-v1".into(),
+            artifact_digest: None,
+            top_k: 3,
+            anchors: Vec::new(),
+        };
+        let labels = ["SIMPLE", "REASONING", "MEDIUM", "COMPLEX"].map(String::from);
+        let result =
+            CandleClassifier::rank_from_head(&[2.0, 0.0, 0.0, 1.0], &labels, Some(&taxonomy))
+                .expect("head ranking must succeed");
+        assert_eq!(
+            result
+                .ranked
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["SIMPLE", "COMPLEX", "MEDIUM", "REASONING"],
+            "anchor top_k must not remove classes from the head distribution"
+        );
+        assert!(result.ranked.iter().all(|r| (0.0..=1.0).contains(&r.score)));
+        let sum: f64 = result.ranked.iter().map(|r| r.score).sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-6,
+            "probabilities must sum to one: {sum}"
+        );
+        assert!(result
+            .ranked
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score));
+        assert_eq!(result.status, ClassifyStatus::Ok);
+        assert_eq!(result.classifier_id, taxonomy.classifier_id);
+        assert_eq!(result.model_revision, taxonomy.model_revision);
+        assert_eq!(result.tokenizer_revision, taxonomy.tokenizer_revision);
+        assert_eq!(result.taxonomy_revision, taxonomy.taxonomy_revision);
+    }
 
     /// U-070 (AC-006/AC-010): the typed result must carry ranked semantic
     /// signals with scores and revision fingerprint fields, and MUST NOT contain

@@ -147,10 +147,13 @@ The exact-result cache uses bounded FIFO eviction by default. Set
 workload with a reusable hot set. The only accepted values are `fifo` and `lru`;
 an invalid explicit value prevents startup rather than silently changing policy.
 
-Scores are cosine similarities against labelled anchors, not probabilities. They
-are comparable WITHIN one response, which is what makes the margin between the
-top two labels meaningful, but they are not calibrated across models or
-taxonomies and should not be read as confidence in a statistical sense.
+Scores depend on the artifact: embedding-only models return cosine similarities
+against labelled anchors; models with a usable trained classification head return
+softmax probabilities over all head classes. Both paths return every class,
+ranked highest first. `top_k` controls the number of nearest anchors averaged per
+label, not the number of returned classes. Scores are not necessarily calibrated
+across models or taxonomies; a softmax probability alone does not establish
+statistical confidence.
 
 **Optional: semantic result cache.** Off by default, and not even compiled into
 the default build. The built-in exact-match cache only reuses a label for the
