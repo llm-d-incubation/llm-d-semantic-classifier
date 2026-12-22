@@ -82,6 +82,9 @@ struct Entry {
 /// into measured overhead. Start where the cost is unambiguous.
 pub struct MemoryTextCache {
     /// band key -> entry ids
+    ///
+    /// Lock order: whenever both locks are held, `index` is taken before
+    /// `entries`.
     index: Mutex<HashMap<u64, Vec<usize>>>,
     /// id -> entry; ids are positions in a bounded ring
     entries: Mutex<Vec<Entry>>,
@@ -136,10 +139,12 @@ impl TextCache for MemoryTextCache {
     }
 
     fn insert(&self, sig: &Signature, result: &ClassificationResult, identity: &str) {
-        let Ok(mut entries) = self.entries.lock() else {
+        // Same lock order as `lookup`: `index`, then `entries`. Taking them in
+        // the opposite order deadlocks against a concurrent lookup.
+        let Ok(mut index) = self.index.lock() else {
             return;
         };
-        let Ok(mut index) = self.index.lock() else {
+        let Ok(mut entries) = self.entries.lock() else {
             return;
         };
         let id = if entries.len() < self.capacity {
@@ -352,6 +357,53 @@ mod tests {
                 hit.ranked[0].id, "FIRST",
                 "an evicted entry was served from a stale band key"
             ),
+        }
+    }
+
+    /// `lookup` and `insert` both take the `index` and `entries` locks. They
+    /// must take them in the same order, or a lookup holding `index` and an
+    /// insert holding `entries` wait on each other forever. The service runs
+    /// several inference workers, so a lookup and an insert on one shared cache
+    /// do run at the same time.
+    #[test]
+    fn u108_concurrent_lookup_and_insert_do_not_deadlock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        const THREADS: usize = 4;
+        const ITERATIONS: usize = 20_000;
+
+        // A small ring so inserts also exercise the eviction path.
+        let cache = Arc::new(MemoryTextCache::new(8, 0.6));
+        let sigs: Arc<Vec<Signature>> = Arc::new(
+            (0..16)
+                .map(|i| signature(&format!("prompt number {i} about contracts and liability")))
+                .collect(),
+        );
+
+        let (done_tx, done_rx) = mpsc::channel();
+        for t in 0..THREADS {
+            let cache = Arc::clone(&cache);
+            let sigs = Arc::clone(&sigs);
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                for i in 0..ITERATIONS {
+                    let sig = &sigs[(t + i) % sigs.len()];
+                    if t % 2 == 0 {
+                        let _ = cache.lookup(sig, "id-1");
+                    } else {
+                        cache.insert(sig, &result("X"), "id-1");
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+        }
+        drop(done_tx);
+
+        for _ in 0..THREADS {
+            done_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("concurrent lookup and insert deadlocked on the index and entries locks");
         }
     }
 
