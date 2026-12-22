@@ -732,6 +732,18 @@ impl Embedder {
                 .embed_and_classify(inputs.into_iter().next().unwrap())
                 .map(|r| vec![r]);
         }
+        // The ONNX backbone's serving `forward` is batch-1 (`[1, n]`): a
+        // `(B, W)` tensor reaching it is flattened into ONE sequence of `B*W`
+        // tokens. Its `forward_batch` is a measurement path with no serving
+        // parity evidence, so keep ONNX serial here, as the trait promises for
+        // backends without a batch implementation.
+        #[cfg(feature = "onnx")]
+        if matches!(self.model, Backbone::Onnx(_)) {
+            return inputs
+                .into_iter()
+                .map(|ids| self.embed_and_classify(ids))
+                .collect();
+        }
         let batch = inputs.len();
         let width = inputs.iter().map(Vec::len).max().unwrap();
         if inputs.iter().any(Vec::is_empty) {

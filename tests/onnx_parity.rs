@@ -347,3 +347,42 @@ fn requesting_an_absent_execution_provider_fails_loudly() {
         ),
     }
 }
+
+/// The SERVING batch path must work on the ONNX backbone.
+///
+/// PR #55 added `Embedder::embed_and_classify_batch`, written against a tree
+/// with no ONNX engine. Staging carries both. The ONNX `forward` is a
+/// batch-1 call (`[1, n]`), so a `(B, W)` batch reaching it would be flattened
+/// into ONE sequence of `B*W` tokens. Every row must instead equal what it gets
+/// on its own -- the same contract #55 holds Candle to.
+#[test]
+fn serving_batch_on_onnx_matches_each_row_alone() {
+    if !ort_available() {
+        return;
+    }
+    let onnx = load(&fixture(), true);
+    assert_eq!(
+        onnx.engine(),
+        "onnxruntime",
+        "ONNX export was not picked up"
+    );
+
+    let texts = ["t0", "t1 t2 t3", "t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14"];
+    let rows: Vec<Vec<u32>> = texts
+        .iter()
+        .map(|t| onnx.tokenize(t).expect("tokenize"))
+        .collect();
+    let batched = onnx
+        .embed_and_classify_batch(rows.clone())
+        .expect("ONNX serving batch must not fail");
+    assert_eq!(batched.len(), rows.len(), "one output per input");
+    for ((row, text), (vector, _)) in rows.into_iter().zip(texts).zip(batched) {
+        let (solo, _) = onnx.embed_and_classify(row).expect("solo");
+        let worst = solo
+            .iter()
+            .zip(&vector)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-5, "batched row {text:?} drifted by {worst:.3e}");
+    }
+}
