@@ -46,6 +46,28 @@ for tax in sorted(by_tax):
     for lab, row in zip(best["labels"], best["confusion"]):
         out.append(f"| **{lab}** | " + " | ".join(str(v) for v in row) + " |")
     out.append("")
+    if tax == "complexity":
+        # Derive the interpretation from the selected arm, including label order,
+        # so future evaluations cannot silently retain today's error counts.
+        index = {label: i for i, label in enumerate(best["labels"])}
+        matrix = best["confusion"]
+        simple, reasoning = index["SIMPLE"], index["REASONING"]
+        medium, complex_ = index["MEDIUM"], index["COMPLEX"]
+        errors = sum(sum(row) - row[i] for i, row in enumerate(matrix))
+        down, up = matrix[complex_][medium], matrix[medium][complex_]
+        out += ["### Interpreting complexity", "",
+                f"In the best arm on these {best['n']} held-out prompts, `SIMPLE` was correct on",
+                f"{matrix[simple][simple]}/{sum(matrix[simple])} examples and `REASONING` on "
+                f"{matrix[reasoning][reasoning]}/{sum(matrix[reasoning])}.",
+                f"There were {errors} errors overall: {down} `COMPLEX -> MEDIUM`,",
+                f"{up} `MEDIUM -> COMPLEX`, and {errors - down - up} involving other label pairs.",
+                "",
+                "These counts describe this small evaluation set, not accuracy on arbitrary traffic.",
+                "The labels are coarse semantic signals; they do not estimate whether a particular",
+                "candidate model will answer correctly. Difficulty depends on the candidate's",
+                "capabilities, which this evaluation does not vary. Candidate-aware scoring remains",
+                "open in [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18);",
+                "model selection belongs to the gateway.", ""]
 
 open("docs/benchmarks/classification-accuracy.md", "w").write("\n".join(out) + "\n")
 print(f"wrote docs/benchmarks/classification-accuracy.md ({len(rows)} arms)")

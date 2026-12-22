@@ -25,6 +25,7 @@ acceptance criterion, every required test ID, and its execution status.
 | Gap | Impact | Phase |
 | --- | --- | --- |
 | Cost accuracy trails the other signals | `cost` is now fine-tuned (0.833 held-out, up from 0.750 on a general-purpose embedder) but remains the weakest of the three. Cross-model label verification discarded 34% of its synthetic corpus for disagreement, against far less for complexity, which says the tiers are genuinely more ambiguous rather than merely under-trained | 0.2 |
+| Complexity does not estimate success for a candidate model | the 80-prompt held-out evaluation separates SIMPLE and REASONING well, but both mistakes are COMPLEX predicted as MEDIUM. This does not establish accuracy on arbitrary traffic or success probabilities for particular models; see [the interpretation below](#interpreting-complexity) and [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18) | planned |
 | No generic domain classification | the ModernBERT domain classifier is a SEQUENCE-classification model and the 0.1 backend ranks embeddings against anchors, so it cannot serve one. It is deliberately not offered by `hack/fetch-model`: fetching an artifact the runtime cannot rank against produces confident nonsense rather than an error. Needs a sequence-classification runtime adapter | 0.25 |
 | No BUILT-IN custom domain classifiers | routing by business function (sales, shipping, finance, support) requires supplying your own definition. The mechanism works and is documented in [classifiers.md](classifiers.md), but no business-domain taxonomy ships by default | 0.4 |
 | Single classifier per service instance | no registry, no per-classifier queues or lanes | 0.23 |
@@ -73,6 +74,23 @@ If you hit something not listed here, please open an issue. Reports that include
 the commit SHA, the classifier artifact revision, and how to reproduce are the
 most useful. Security issues follow [SECURITY.md](../SECURITY.md) instead.
 
+## Interpreting complexity
+
+The [held-out complexity evaluation](benchmarks/classification-accuracy.md#complexity)
+reports 0.975 accuracy on 80 hand-written prompts: SIMPLE, MEDIUM and REASONING
+are each correct on 20/20 examples; COMPLEX is correct on 18/20, with the other
+two predicted as MEDIUM. Separation at the extremes is strong on this set, while
+the observed mistakes fall at the MEDIUM/COMPLEX boundary. Twenty examples per
+class do not establish reliability across workloads.
+
+A complexity label is a coarse signal about the supplied text, not a measured
+probability that a particular model will succeed. The evaluation does not vary
+candidate models or record their task outcomes. A task may be easy for one
+model and difficult for another, so mapping these labels to deployment targets
+requires evaluation against those candidates. Candidate-aware scoring is
+tracked in [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18).
+Model selection, cost and policy decisions remain with the gateway.
+
 ## Why sensitivity plateaus around 0.88-0.89
 
 Worth stating explicitly, because the obvious next step does not work.
@@ -88,8 +106,9 @@ Essentially every error is `INTERNAL` predicted as `CONFIDENTIAL`, or `PUBLIC` a
 `INTERNAL`. Those boundaries are ORGANISATIONAL POLICY, not properties of the text:
 whether "summarise the postmortem for last Tuesday's outage" is internal or confidential
 depends on a disclosure rule, and no volume of synthetic data can learn a policy the data
-does not encode. Complexity reaches 0.975 on the same method because SIMPLE versus
-REASONING is a property of the text itself.
+does not encode. The complexity evaluation reaches 0.975 on its 80-prompt set,
+with strong separation of SIMPLE and REASONING on that set. This does not
+establish model-independent task difficulty; see [Interpreting complexity](#interpreting-complexity).
 
 The retrained model was therefore NOT published. Shipping a second artifact whose advantage
 is not established adds confusion rather than value, and the currently pinned model has the
