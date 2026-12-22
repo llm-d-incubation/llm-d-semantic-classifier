@@ -179,7 +179,7 @@ pub enum BackboneKind {
 ///
 /// Dispatch is on the config's `model_type`, the field the HF ecosystem already
 /// uses to select an architecture. Sniffing tensor names would be worse than
-/// useless here: the two architectures share many names, so a mis-detection
+/// useless here: the two architectures share many names, so a misidentification
 /// would load, run, and emit silently wrong embeddings -- the failure shape this
 /// project has already been bitten by once, where argmax survived a broken
 /// transform and only calibration revealed it.
@@ -782,7 +782,7 @@ mod tests {
     ///
     /// Detection is on `model_type`, the field the HF ecosystem already uses to
     /// pick an architecture, rather than on sniffing tensor names: a
-    /// mis-detected backbone would still load many shared tensors and then emit
+    /// misidentified backbone would still load many shared tensors and then emit
     /// silently wrong embeddings, which is the failure mode this project can
     /// least afford (see the cosine-similarity normalisation incident).
     #[test]

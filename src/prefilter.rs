@@ -235,9 +235,9 @@ mod tests {
     fn u095_bands_retrieve_a_near_duplicate() {
         let a = signature("rewrite this paragraph to be more concise and direct");
         let b = signature("rewrite this paragraph to be more concise and direct please");
-        let (ba, bb) = (bands(&a, 16), bands(&b, 16));
+        let (bands_a, bands_b) = (bands(&a, 16), bands(&b, 16));
         assert!(
-            ba.iter().any(|x| bb.contains(x)),
+            bands_a.iter().any(|x| bands_b.contains(x)),
             "near-duplicate at J={:.3} shared no band",
             a.jaccard(&b)
         );

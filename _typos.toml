@@ -5,3 +5,8 @@ extend-exclude = [
     # Third-party source is preserved verbatim apart from documented patches.
     "vendor/**",
 ]
+
+[default.extend-identifiers]
+# Candle API spellings; keep the actual identifiers and code examples intact.
+from_mmaped_safetensors = "from_mmaped_safetensors"
+arange = "arange"
