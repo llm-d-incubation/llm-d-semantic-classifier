@@ -2,4 +2,6 @@
 extend-exclude = [
     # Model tokenizer vocabularies contain arbitrary text fragments.
     "**/tokenizer.json",
+    # Third-party source is preserved verbatim apart from documented patches.
+    "vendor/**",
 ]
