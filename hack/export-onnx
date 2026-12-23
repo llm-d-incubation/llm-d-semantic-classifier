@@ -52,7 +52,11 @@ if int8:
     from onnxruntime.quantization import quantize_dynamic, QuantType
     tmp = target.with_suffix(".fp32.onnx")
     target.rename(tmp)
-    quantize_dynamic(str(tmp), str(target), weight_type=QuantType.QInt8)
+    # PER-CHANNEL (one scale per output column), not the library default
+    # per-tensor. Every INT8 number in ADR-0008 was measured per-channel;
+    # per-tensor shares one scale across a whole weight matrix and missed the
+    # parity gate by 65x on `cost` (hack/quant-sweep.py).
+    quantize_dynamic(str(tmp), str(target), weight_type=QuantType.QInt8, per_channel=True)
     tmp.unlink()
     print(f"quantised to INT8 ({target.stat().st_size/1e6:.1f} MB)")
 PY
