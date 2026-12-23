@@ -61,6 +61,48 @@ impl Tokenizer {
             .map_err(TokenizerError::Tokenizers)?;
         Ok(encoding.get_ids().to_vec())
     }
+
+    /// Token IDs **and** the attention mask the tokenizer produced.
+    ///
+    /// `tokenize` discards the mask, which is safe only while every ModelCar
+    /// uses `padding.strategy = BatchLongest` -- at batch 1 that pads nothing,
+    /// so an all-ones mask is correct by accident. A checkpoint with `Fixed`
+    /// padding (stock `sentence-transformers/all-MiniLM-L6-v2` ships exactly
+    /// that) returns real `[PAD]` tokens, and an all-ones mask then attends to
+    /// them and pools them into the embedding: measured error 0.18 per
+    /// component, silent, and presenting as "accuracy regressed".
+    pub fn tokenize_with_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>), TokenizerError> {
+        let encoding = self
+            .inner
+            .encode(text, true)
+            .map_err(TokenizerError::Tokenizers)?;
+        Ok((
+            encoding.get_ids().to_vec(),
+            encoding.get_attention_mask().to_vec(),
+        ))
+    }
+
+    /// The padding strategy the tokenizer config declares, lowercased.
+    ///
+    /// Read from the raw JSON rather than the crate, because the crate
+    /// normalises `Fixed`/`BatchLongest` into a single runtime type and the
+    /// distinction is exactly what must be refused.
+    pub fn padding_strategy(raw: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let p = v.get("padding")?;
+        if p.is_null() {
+            return None;
+        }
+        let st = p.get("strategy")?;
+        if st.is_string() {
+            return Some(st.as_str()?.to_ascii_lowercase());
+        }
+        // `{"Fixed": 128}` -- an object whose single key names the strategy.
+        st.as_object()?
+            .keys()
+            .next()
+            .map(|k| k.to_ascii_lowercase())
+    }
 }
 
 #[cfg(test)]

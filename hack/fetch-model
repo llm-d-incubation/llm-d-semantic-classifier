@@ -17,12 +17,28 @@
 #   ./hack/fetch-model --classifier sensitivity   # other built-in taxonomies
 #   ./hack/fetch-model --list
 set -euo pipefail
+# --onnx: also produce the ONNX export, so the fetched ModelCar serves on the
+# ONNX backend. The export is the per-channel INT8 model (onnx/model_int8.onnx),
+# the default engine since ADR-0008; --onnx-fp32 exports fp32 instead (identical
+# labels to Candle, ~2.4x rather than ~5.5x). Off unless asked for, because the
+# export needs torch, which the fetch path otherwise does not; without it
+# llm-d-sc loads the safetensors on Candle as before.
+WANT_ONNX=0; ONNX_INT8=1
+for a in "$@"; do
+  case "$a" in
+    --onnx) WANT_ONNX=1 ;;
+    --onnx-fp32) WANT_ONNX=1; ONNX_INT8=0 ;;
+  esac
+done
 cd "$(dirname "$0")/.."
 
 CLASSIFIER="complexity"
 while [ $# -gt 0 ]; do
   case "$1" in
     --classifier) CLASSIFIER="${2:?--classifier needs a name}"; shift 2;;
+    # Consumed by the pre-scan above; without this case the strict parser
+    # rejected them, so `--onnx` exited 2 before ever exporting.
+    --onnx|--onnx-fp32) shift;;
     --list)
       echo "available classifiers:"
       echo "  complexity   (DEFAULT) cnuland/llm-d-sc-complexity"
@@ -57,7 +73,7 @@ case "$CLASSIFIER" in
     ;;
   cost)
     REPO="cnuland/llm-d-sc-cost"
-    REV="main"
+    REV="685354650683112d7a13209a90ced7e5656d1245"
     TARGET="artifacts/models/cost"
     FILES=("model.safetensors" "tokenizer.json" "config.json" "modules.json"
            "1_Pooling/config.json")
@@ -73,13 +89,22 @@ case "$CLASSIFIER" in
     echo "[fetch-model] unknown classifier '$CLASSIFIER' (try --list)" >&2; exit 2;;
 esac
 
+SOURCE_RECORD="$TARGET/.fetch-model-source"
 missing=0
 for f in "${FILES[@]}"; do
   [ -s "$TARGET/$f" ] || { echo "[fetch-model] missing or empty: $TARGET/$f"; missing=1; }
 done
-if [ "$missing" -eq 0 ]; then
+source_matches=0
+if [ -f "$SOURCE_RECORD" ] && [ "$(sed -n '1p' "$SOURCE_RECORD")" = "$REPO" ] \
+  && [ "$(sed -n '2p' "$SOURCE_RECORD")" = "$REV" ]; then
+  source_matches=1
+fi
+if [ "$missing" -eq 0 ] && [ "$source_matches" -eq 1 ]; then
   echo "[fetch-model] $CLASSIFIER already present in $TARGET, skipping download"
   exit 0
+fi
+if [ "$missing" -eq 0 ]; then
+  echo "[fetch-model] $CLASSIFIER files do not match the configured source, refreshing"
 fi
 
 mkdir -p "$TARGET"
@@ -98,4 +123,15 @@ PY
 for f in "${FILES[@]}"; do
   [ -s "$TARGET/$f" ] || { echo "[fetch-model] FAIL: $TARGET/$f missing or zero-size" >&2; exit 1; }
 done
+printf '%s\n%s\n' "$REPO" "$REV" > "$SOURCE_RECORD"
 echo "[fetch-model] OK: $CLASSIFIER ($REPO@${REV:0:12}) present in $TARGET"
+
+if [ "$WANT_ONNX" = "1" ]; then
+  if [ "$ONNX_INT8" = "1" ]; then
+    echo "[fetch-model] exporting ONNX INT8 (per-channel) for $TARGET"
+    "$(dirname "$0")/export-onnx" "$TARGET" --int8
+  else
+    echo "[fetch-model] exporting ONNX fp32 for $TARGET"
+    "$(dirname "$0")/export-onnx" "$TARGET"
+  fi
+fi

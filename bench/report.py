@@ -1,140 +1,77 @@
 #!/usr/bin/env python3
-"""Generate the statistical report from captured campaign JSON.
+"""Turn campaign.json into the report tables, matching the v0.2 round-3 format.
 
-Methodology rule 6: published numbers are GENERATED from the JSON. Nothing here
-is transcribed by hand, so a figure in the report always has a raw file behind
-it. Run after a campaign; point --src at the pulled results directory.
+Knee definition, stated so it is arguable rather than asserted: the knee is the
+highest offered rate at which the server still keeps up -- served throughput
+within 5% of offered -- AND p99 has not yet departed from its unloaded value by
+more than 3x. Past it, additional offered load buys no throughput and only
+queueing. Reporting a single "max throughput" without the knee hides the fact
+that the last stable point is often far below the peak.
 """
-import argparse, glob, json, os
+import json, sys
 
-def load(src):
-    rows = []
-    for p in sorted(glob.glob(os.path.join(src, "json", "*.json"))):
-        try:
-            rows.append(json.load(open(p)))
-        except Exception:
-            pass
-    return rows
+rows = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "results/campaign.json"))
+knee = [r for r in rows if r.get("phase") == "knee"]
+scale = [r for r in rows if r.get("phase") == "scale"]
+engines = sorted({r["engine_arm"] for r in rows})
 
-def fmt(n, d=0):
-    return f"{n:,.{d}f}"
+def f(x, p=1):
+    return "-" if x is None else f"{x:,.{p}f}"
 
-def table(rows, keycol, keyfn, title, note=""):
-    """One dimension's table, in the units a network engineer reads:
-    sessions/sec and sessions/min alongside the full latency distribution."""
-    out = [f"\n### {title}\n"]
-    if note:
-        out.append(note + "\n")
-    out.append(f"| {keycol} | req/s | req/min | p50 ms | p90 ms | p95 ms | p99 ms | p99.9 ms | max ms | mean ms | stddev ms | errors | err % |")
-    out.append("|---:" * 13 + "|")
-    for r in rows:
-        l = r["latency"]
-        out.append(
-            f"| {keyfn(r)} | {fmt(r['throughput_rps'])} | {fmt(r['throughput_rpm'])} | "
-            f"{l['p50_ms']:.3f} | {l['p90_ms']:.3f} | {l['p95_ms']:.3f} | {l['p99_ms']:.3f} | "
-            f"{l['p999_ms']:.3f} | {l['max_ms']:.3f} | {l['mean_ms']:.3f} | {l['stddev_ms']:.3f} | "
-            f"{r['errors']:,} | {r['error_rate_pct']:.3f} |")
-    return "\n".join(out) + "\n"
+print("# llm-d-sc benchmark campaign\n")
+for e in engines:
+    rs = sorted([r for r in knee if r["engine_arm"] == e], key=lambda r: r["offered_rate"])
+    if not rs:
+        continue
+    base_p99 = next((r["p99_ms"] for r in rs if r.get("p99_ms")), None)
+    print(f"\n## Knee sweep — {e} (1 replica)\n")
+    print("| offered rps | served cls/s | attain | spread | p50 ms | p90 ms | p95 ms | p99 ms | max ms | errors |")
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    kneepoint = None
+    for r in rs:
+        att = (r["server_cls_per_sec"] / r["offered_rate"] * 100
+               if r.get("server_cls_per_sec") and r["offered_rate"] else None)
+        stable = (att is not None and att >= 95.0 and base_p99
+                  and r.get("p99_ms") and r["p99_ms"] <= base_p99 * 3)
+        if stable:
+            kneepoint = r
+        mark = "" if stable else "  ⚠"
+        print(f"| {r['offered_rate']:,}{mark} | {f(r['server_cls_per_sec'])} | "
+              f"{f(att)}% | {f(r.get('spread_pct'))}% | {f(r.get('p50_ms'),2)} | "
+              f"{f(r.get('p90_ms'),2)} | {f(r.get('p95_ms'),2)} | {f(r.get('p99_ms'),2)} | "
+              f"{f(r.get('max_ms'),2)} | {r.get('errors','-')} |")
+    peak = max((r["server_cls_per_sec"] or 0) for r in rs)
+    if kneepoint:
+        print(f"\n**Knee: {kneepoint['offered_rate']:,} rps** — last rate holding ≥95% "
+              f"attainment with p99 within 3× of unloaded "
+              f"({f(kneepoint.get('p99_ms'),2)} ms). Peak served: {f(peak)} cls/s. "
+              f"Rows marked ⚠ are past the knee: offered load buys queueing, not throughput.")
+    else:
+        print(f"\n**No stable knee found** — saturated at or below the lowest rate tested. "
+              f"Peak served: {f(peak)} cls/s.")
 
-def sel(rows, prefix):
-    return sorted([r for r in rows if r["label"].startswith(prefix)], key=lambda r: r["label"])
+if scale:
+    print("\n\n## Horizontal scaling\n")
+    print("| engine | replicas | offered rps | served cls/s | factor | per replica | p50 ms | p99 ms |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for e in engines:
+        rs = [r for r in knee if r["engine_arm"] == e and r["replicas"] == 1]
+        base = max((r["server_cls_per_sec"] or 0) for r in rs) if rs else None
+        for r in sorted([x for x in scale if x["engine_arm"] == e], key=lambda x: x["replicas"]):
+            fac = (r["server_cls_per_sec"] / base) if base and r.get("server_cls_per_sec") else None
+            per = (r["server_cls_per_sec"] / r["replicas"]) if r.get("server_cls_per_sec") else None
+            print(f"| {e} | {r['replicas']} | {r['offered_rate']:,} | "
+                  f"{f(r['server_cls_per_sec'])} | {f(fac,2)}× | {f(per)} | "
+                  f"{f(r.get('p50_ms'),2)} | {f(r.get('p99_ms'),2)} |")
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="results")
-    ap.add_argument("--out", default="STATISTICAL-REPORT.md")
-    a = ap.parse_args()
-    rows = load(a.src)
-    doc = ["# llm-d-sc v0.2-staging — statistical report", ""]
-    doc.append(f"Generated from {len(rows)} captured runs. Every row is one measured arm; "
-               "raw per-request samples for each are in `results/raw/<label>.csv`.")
-    doc.append("")
-    doc.append("Latency is wall-clock round-trip time measured at the driver, so it includes "
-               "network transit, transport framing, admission, queue wait and service. "
-               "Percentiles are nearest-rank, matching `llm-d-sc/src/bench.rs::percentile`. "
-               "Mean and standard deviation are reported ALONGSIDE the distribution, never "
-               "instead of it.")
-
-    if sel(rows, "c1-"):
-        doc.append(table(sel(rows, "c1-"), "offered concurrency",
-                         lambda r: r["concurrency"],
-                         "C1 — Offered-load ladder (1 replica, 4 workers, cache-hit, 256 B)",
-                         "Closed-loop: `offered concurrency` is the number of simultaneously "
-                         "outstanding requests, i.e. the session depth the service is asked to hold."))
-    if sel(rows, "c2-"):
-        for m in ("hit", "miss"):
-            r2 = [r for r in sel(rows, "c2-") if r["cache_mode"] == m]
-            if r2:
-                doc.append(table(r2, "executor workers",
-                                 lambda r: r["label"].split("-")[1].lstrip("w"),
-                                 f"C2 — Vertical scale: executor workers ({m} path)",
-                                 "CPU limit tracks worker count, so this is worker width, not CPU starvation."))
-    if sel(rows, "c3-"):
-        for m in ("hit", "miss"):
-            r3 = [r for r in sel(rows, "c3-") if r["cache_mode"] == m]
-            if r3:
-                doc.append(table(r3, "replicas",
-                                 lambda r: r["label"].split("-")[1].lstrip("r"),
-                                 f"C3 — Horizontal scale: replicas ({m} path)"))
-    if sel(rows, "c4-"):
-        for m in ("hit", "miss"):
-            r4 = [r for r in sel(rows, "c4-") if r["cache_mode"] == m]
-            if r4:
-                doc.append(table(r4, "context bytes", lambda r: r["context_bytes"],
-                                 f"C4 — Context-window sensitivity ({m} path)"))
-    if sel(rows, "c5-"):
-        for m in ("hit", "miss"):
-            r5 = [r for r in sel(rows, "c5-") if r["cache_mode"] == m]
-            if r5:
-                doc.append(table(r5, "taxonomy", lambda r: r["label"].split("-")[1],
-                                 f"C5 — Route/taxonomy size ({m} path)"))
-    for pref, title, keyf, note in [
-        ("c1v2-", "C1v2 — Offered-load ladder, POST tcp_nodelay fix (1 replica, 4 workers, hit)",
-         lambda r: r["concurrency"], "Supersedes C1. The earlier ladder's retrograde region was measurement apparatus."),
-        ("c8-", "C8 — Hit-ratio sweep: exact vs redis-semantic across realistic mixes",
-         lambda r: r["label"].replace("c8-", ""),
-         "The operationally decisive curve. `hr` is the percentage of requests drawn from the warm keyspace."),
-        ("c9-", "C9 — Transport: ClusterIP vs direct Pod-IP fan-out (4 replicas)",
-         lambda r: r["label"].replace("c9-", ""),
-         "Tests whether the Service layer is a ceiling. It is not."),
-        ("c10-", "C10 — Connections held INDEPENDENT of concurrency (concurrency fixed at 256)",
-         lambda r: r["connections"],
-         "HTTP/2 multiplexing depth. A client-side tuning parameter, not a service property."),
-        ("c11-", "C11 — Praxis gateway saturation ladder (paired: classified vs static control)",
-         lambda r: r["label"].replace("c11-", ""),
-         "Both listeners are identical apart from cluster selection, so the delta is the cost of deciding semantically."),
-        ("c13-", "C13 — Cross-replica semantic cache (4 replicas, cold, 2000 keys)",
-         lambda r: r["label"].replace("c13-", ""), ""),
-        ("c12-", "C12 — Soak: 10 minutes sustained at 95% hit ratio",
-         lambda r: r["label"].replace("c12-", ""), ""),
-    ]:
-        rr = sel(rows, pref)
-        if rr:
-            doc.append(table(rr, "arm", keyf, title, note))
-    for pref, name in [("c2v2-", "C2v2 — Vertical scale POST-fix"), ("c3v2-", "C3v2 — Horizontal scale POST-fix")]:
-        for m in ("hit", "miss"):
-            rr = [r for r in sel(rows, pref) if r["cache_mode"] == m]
-            if rr:
-                doc.append(table(rr, "arm", lambda r: r["label"].split("-")[1],
-                                 f"{name} ({m} path)", ""))
-    if sel(rows, "c7-"):
-        for m in ("miss", "hit"):
-            r7 = [r for r in sel(rows, "c7-") if r["cache_mode"] == m]
-            if r7:
-                doc.append(table(r7, "anchors / cache",
-                                 lambda r: r["label"].replace("c7-a", "").replace("-" + m, ""),
-                                 f"C7 — Route count: synthetic taxonomies, 48-2000 anchors ({m} path)",
-                                 "Ranking is anchor-topk-mean: one cosine similarity per ANCHOR. "
-                                 "This sweep asks whether ranking cost ever becomes a meaningful "
-                                 "fraction of a request, which is the precondition for the semantic "
-                                 "cache to have anything worth saving."))
-    if sel(rows, "c6-"):
-        doc.append(table(sel(rows, "c6-"), "arm", lambda r: r["label"].replace("c6-", ""),
-                         "C6 — Semantic cache: exact vs redis-semantic",
-                         "`ks` is the key space: how many DISTINCT prompts the workload cycles "
-                         "through, i.e. its repetition rate."))
-    open(a.out, "w").write("\n".join(doc) + "\n")
-    print(f"wrote {a.out} from {len(rows)} runs")
-
-if __name__ == "__main__":
-    main()
+print("\n\n## Engine comparison at peak (1 replica)\n")
+print("| engine | peak served cls/s | vs candle |")
+print("|---|---:|---:|")
+peaks = {}
+for e in engines:
+    rs = [r for r in knee if r["engine_arm"] == e]
+    if rs:
+        peaks[e] = max((r["server_cls_per_sec"] or 0) for r in rs)
+cb = peaks.get("candle")
+for e, p in peaks.items():
+    print(f"| {e} | {f(p)} | {f(p/cb,2)+'×' if cb else '-'} |")

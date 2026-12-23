@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! AC-008 proving test (integration): the bounded queue is IN the request path.
 //!
 //! ADR-0002 / AC-008 require the model forward NOT to run on a Tokio network

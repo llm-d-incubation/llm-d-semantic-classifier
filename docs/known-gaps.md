@@ -19,13 +19,13 @@ acceptance criterion, every required test ID, and its execution status.
 | --- | --- | --- |
 | Insufficient context is not inferred automatically | `ABSTAIN` is emitted when a gateway explicitly marks context as delta-only. The service does not yet infer insufficient context from text, and it has no optional session feature cache to recover it | 0.22 |
 | Scores are similarities, not calibrated probabilities | ranked scores are cosine similarities against labelled anchors. They are comparable within one response, which makes the margin between the top two meaningful, but not across models or taxonomies, and should not be read as statistical confidence | 0.21 |
-| Result cache eviction is FIFO | the cache is bounded (50k entries) so memory is finite, but eviction is insertion-order rather than least-recently-used. FIFO was chosen because it bounds memory at one push and one pop per insert, while LRU needs recency bookkeeping on every hit and a hit is 632 nanoseconds | 0.22 |
 
 ## Capability
 
 | Gap | Impact | Phase |
 | --- | --- | --- |
 | Cost accuracy trails the other signals | `cost` is now fine-tuned (0.833 held-out, up from 0.750 on a general-purpose embedder) but remains the weakest of the three. Cross-model label verification discarded 34% of its synthetic corpus for disagreement, against far less for complexity, which says the tiers are genuinely more ambiguous rather than merely under-trained | 0.2 |
+| Complexity does not estimate success for a candidate model | the 80-prompt held-out evaluation separates SIMPLE and REASONING well, but both mistakes are COMPLEX predicted as MEDIUM. This does not establish accuracy on arbitrary traffic or success probabilities for particular models; see [the interpretation below](#interpreting-complexity) and [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18) | planned |
 | No generic domain classification | the ModernBERT domain classifier is a SEQUENCE-classification model and the 0.1 backend ranks embeddings against anchors, so it cannot serve one. It is deliberately not offered by `hack/fetch-model`: fetching an artifact the runtime cannot rank against produces confident nonsense rather than an error. Needs a sequence-classification runtime adapter | 0.25 |
 | No BUILT-IN custom domain classifiers | routing by business function (sales, shipping, finance, support) requires supplying your own definition. The mechanism works and is documented in [classifiers.md](classifiers.md), but no business-domain taxonomy ships by default | 0.4 |
 | Single classifier per service instance | no registry, no per-classifier queues or lanes | 0.23 |
@@ -36,8 +36,6 @@ acceptance criterion, every required test ID, and its execution status.
 | Gap | Impact | Phase |
 | --- | --- | --- |
 | Executor width is not auto-tuned | the executor now runs a real worker pool (default 4, `LLM_D_SC_INFERENCE_WORKERS`), but the best width for a given host and quantisation is not discovered automatically | 0.2 |
-| No per-request deadlines or cancellation | a queued request cannot be abandoned when the caller has already given up | 0.2 |
-| No graceful drain | shutdown does not stop admission and drain in-flight work in a defined order | 0.2 |
 
 ## Observability
 
@@ -50,7 +48,7 @@ acceptance criterion, every required test ID, and its execution status.
 
 | Gap | Impact | Phase |
 | --- | --- | --- |
-| Same-node versus cross-node placement | remains unmeasured; the other cluster checks are covered by [`hack/cluster-evidence`](../hack/cluster-evidence) | 0.3 |
+| Same-node versus cross-node placement | remains unmeasured; the other cluster checks are covered by [`hack/cluster-evidence`](../hack/cluster-evidence). [`bench/placement-evidence.py`](../bench/placement-evidence.py) provides the controlled evidence arm; this gap closes only after its observed artifact is published | 0.3 |
 | Benchmarks are single-environment | all published numbers come from one contributor's homelab and have not been independently reproduced. See [performance.md](performance.md) | ongoing |
 | Behaviour under pod CPU limits unknown | published numbers are from an unconstrained host and will not transfer directly | 0.21 |
 
@@ -60,18 +58,38 @@ Listed so the history is legible rather than quietly rewritten.
 
 | Was | Closed by |
 | --- | --- |
+| Result cache eviction was fixed to FIFO | FIFO remains the compatible default; operators can opt into bounded LRU eviction with `LLM_D_SC_CACHE_EVICTION=lru` |
 | Model forward ran on a Tokio network worker | bounded handoff to a dedicated executor thread pool (`I-090`, with `I-091` as the serialisation control) |
 | Concurrency 4 raised miss latency roughly fourfold with no throughput gain | measured after the pool fix (`P-020`/`P-021`): 24 misses take 189.5 ms at width 1 and 44.3 ms at width 4, a 4.27x throughput gain, while forward p50 goes 7.68 ms to 7.17 ms. Added concurrency no longer costs latency |
 | Production path bypassed the result cache and metrics | the real path runs through the shared `ServiceCore` |
 | Classifier ranked against synthetic prototypes and reported synthetic revisions | artifact-backed classifier definitions with real anchors and revisions (`I-072`, `I-073`, `I-074`) |
 | Persistent-channel claim rested on a counter that was never incremented | the claim is now measured server-side by counting accepted TCP connections (`I-002`, with `I-092` as the control) |
 | Only cumulative latency sums were recorded | per-stage histograms with p50/p95/p99 (`U-086` through `U-089`) |
+| Queued inference continued after its caller gave up | expired or cancelled queued jobs are skipped and counted (`I-092`, `I-093`; PR #29) |
+| Shutdown dropped accepted inference work | SIGTERM stops readiness and admission, gracefully stops gRPC, and joins drained inference workers (`U-035`, `I-013`, `R-015`) |
 
 ## Reporting a gap
 
 If you hit something not listed here, please open an issue. Reports that include
 the commit SHA, the classifier artifact revision, and how to reproduce are the
 most useful. Security issues follow [SECURITY.md](../SECURITY.md) instead.
+
+## Interpreting complexity
+
+The [held-out complexity evaluation](benchmarks/classification-accuracy.md#complexity)
+reports 0.975 accuracy on 80 hand-written prompts: SIMPLE, MEDIUM and REASONING
+are each correct on 20/20 examples; COMPLEX is correct on 18/20, with the other
+two predicted as MEDIUM. Separation at the extremes is strong on this set, while
+the observed mistakes fall at the MEDIUM/COMPLEX boundary. Twenty examples per
+class do not establish reliability across workloads.
+
+A complexity label is a coarse signal about the supplied text, not a measured
+probability that a particular model will succeed. The evaluation does not vary
+candidate models or record their task outcomes. A task may be easy for one
+model and difficult for another, so mapping these labels to deployment targets
+requires evaluation against those candidates. Candidate-aware scoring is
+tracked in [#18](https://github.com/llm-d-incubation/llm-d-semantic-classifier/issues/18).
+Model selection, cost and policy decisions remain with the gateway.
 
 ## Why sensitivity plateaus around 0.88-0.89
 
@@ -88,8 +106,9 @@ Essentially every error is `INTERNAL` predicted as `CONFIDENTIAL`, or `PUBLIC` a
 `INTERNAL`. Those boundaries are ORGANISATIONAL POLICY, not properties of the text:
 whether "summarise the postmortem for last Tuesday's outage" is internal or confidential
 depends on a disclosure rule, and no volume of synthetic data can learn a policy the data
-does not encode. Complexity reaches 0.975 on the same method because SIMPLE versus
-REASONING is a property of the text itself.
+does not encode. The complexity evaluation reaches 0.975 on its 80-prompt set,
+with strong separation of SIMPLE and REASONING on that set. This does not
+establish model-independent task difficulty; see [Interpreting complexity](#interpreting-complexity).
 
 The retrained model was therefore NOT published. Shipping a second artifact whose advantage
 is not established adds confusion rather than value, and the currently pinned model has the

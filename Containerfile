@@ -22,6 +22,8 @@ WORKDIR /src
 
 # Layer 1: copy manifests so dependency compilation is cacheable.
 COPY Cargo.toml Cargo.lock ./
+# The Cargo override must be present even during the dependency-cache build.
+COPY vendor/candle-core ./vendor/candle-core
 RUN mkdir -p src/bin \
  && echo 'fn main() {}' > src/lib.rs \
  && echo 'fn main() {}' > src/bin/server.rs \
@@ -52,13 +54,42 @@ RUN cargo build --release --features redis-semantic \
 # FOLLOW-UP: a Red Hat project should ship a UBI runtime. That needs a UBI-based
 # Rust builder (ubi9/rust-toolset) or a static musl build, and is tracked
 # separately rather than blocking the topology evidence.
+# ONNX Runtime, the default engine since ADR-0008 (INT8 by default, Candle as
+# fallback). ort is `load-dynamic`, so the library is opened at runtime from
+# ORT_DYLIB_PATH; without it every pod would silently serve on Candle. Pinned to
+# 1.30.0, the exact library the v0.3 benchmark campaign measured (the x64 .so is
+# byte-identical: sha256 245a6f8c...542e), and verified by tarball checksum.
+FROM debian:bookworm-slim AS ort
+ARG TARGETARCH
+ARG ORT_VERSION=1.30.0
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) arch=x64;     sum=a5ed5a3cac51fbb2e90da632ae43d19212faaa20e76484e62bcb7c23ddb3b3fd ;; \
+      arm64) arch=aarch64; sum=e16a27a8ed330bbc698df7330b0cf56e722f354e3bcc92118682c74ef3c3e3da ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    f="onnxruntime-linux-${arch}-${ORT_VERSION}.tgz"; \
+    curl -sSfL -o "/tmp/$f" "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/$f"; \
+    echo "$sum  /tmp/$f" | sha256sum -c -; \
+    mkdir -p /ort; \
+    tar xzf "/tmp/$f" -C /tmp; \
+    cp "/tmp/onnxruntime-linux-${arch}-${ORT_VERSION}/lib/libonnxruntime.so.${ORT_VERSION}" /ort/
+
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 ENV LLM_D_SC_LISTEN=0.0.0.0:50051 \
     LLM_D_SC_MODEL_DIR=/models \
-    LLM_D_SC_CLASSIFIER=complexity
+    LLM_D_SC_CLASSIFIER=complexity \
+    ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so.1.30.0
+
+# ONNX Runtime for the default INT8 engine (ADR-0008). A ModelCar without an
+# onnx/ export still serves on Candle, and LLM_D_SC_DISABLE_ONNX=1 forces Candle.
+COPY --from=ort /ort/libonnxruntime.so.1.30.0 /usr/local/lib/libonnxruntime.so.1.30.0
 
 # Service binary.
 COPY --from=builder /src/target/release/llm-d-sc-server /usr/local/bin/llm-d-sc

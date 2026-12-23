@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Performance evidence for the cache and the executor pool (P-001, P-004,
 //! P-020, P-021).
 //!

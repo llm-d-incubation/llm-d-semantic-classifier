@@ -1,0 +1,17 @@
+[
+  {
+    "concurrency": 16,
+    "offered_rate": 650,
+    "classifier_cls_per_sec": 109.5,
+    "client_rps": 111.28539323689355,
+    "completed": 3895,
+    "errors": 0,
+    "mean_ms": 143.76424010397963,
+    "driver_ceiling_rps": 111.29332293223797,
+    "driver_limited": true,
+    "p50_ms": 108.27242199999999,
+    "p90_ms": 271.261044,
+    "p99_ms": 323.20555,
+    "classifier_model_dir": "/local/models/cost"
+  }
+]

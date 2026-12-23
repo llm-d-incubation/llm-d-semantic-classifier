@@ -13,15 +13,36 @@
 
 use std::env;
 use std::io;
+use std::time::Duration;
 
+use llm_d_sc::cache::CacheEvictionPolicy;
 use llm_d_sc::classify::load_and_warm_modelcar;
 use llm_d_sc::grpc::classify::ClassifyServer;
+use llm_d_sc::http::{HttpServer, SharedReadiness, DEFAULT_HTTP_LISTEN};
 use llm_d_sc::metrics::LatencyStage;
 
 /// Default TCP listen address.
 const DEFAULT_LISTEN: &str = "0.0.0.0:50051";
 /// Default ModelCar mount directory.
 const DEFAULT_MODEL_DIR: &str = "/models";
+/// Leave time for the pod to exit before Kubernetes' default 30-second grace.
+const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
+const SHUTDOWN_GRACE_ENV: &str = "LLM_D_SC_SHUTDOWN_GRACE_SECS";
+
+/// Optional exact-result cache eviction policy. FIFO is the compatible default.
+const CACHE_EVICTION_ENV: &str = "LLM_D_SC_CACHE_EVICTION";
+
+fn parse_cache_policy(value: Option<&str>) -> io::Result<CacheEvictionPolicy> {
+    match value {
+        Some(value) => value.parse().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CACHE_EVICTION_ENV}: {error}"),
+            )
+        }),
+        None => Ok(CacheEvictionPolicy::default()),
+    }
+}
 
 fn main() -> io::Result<()> {
     let listen = env::var("LLM_D_SC_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_string());
@@ -33,6 +54,16 @@ fn main() -> io::Result<()> {
             "LLM_D_SC_MODEL_DIR must not be empty",
         ));
     }
+    let cache_policy = match env::var(CACHE_EVICTION_ENV) {
+        Ok(value) => parse_cache_policy(Some(&value))?,
+        Err(env::VarError::NotPresent) => parse_cache_policy(None)?,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CACHE_EVICTION_ENV} must be valid Unicode"),
+            ));
+        }
+    };
 
     // Real model lifecycle: validate the ModelCar required-files layout, load
     // tokenizer + config + safetensors, build the Candle classifier, and run a
@@ -47,10 +78,29 @@ fn main() -> io::Result<()> {
     })?;
 
     // Only a loaded+warmed classifier reaches here, so the server reports READY.
-    let server = ClassifyServer::bind_with_classifier(&listen, classifier)?;
+    // The engine is READ from the classifier, never hardcoded: an operator must
+    // be able to tell from the logs which executor actually loaded. Deliberately
+    // NOT "resident Candle classifier" -- on this branch the executor may be
+    // onnxruntime or onnxruntime/int8, and a hardcoded engine name in the READY
+    // line is exactly how a silently-skipped ONNX export stays invisible.
+    let engine = classifier.engine();
+    let server =
+        ClassifyServer::bind_with_classifier_and_cache_policy(&listen, classifier, cache_policy)?;
     eprintln!(
-        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; READY (resident Candle classifier loaded and warmed)",
+        "llm-d-sc: bound {listen} -> {}; ModelCar dir {model_dir}; engine {engine}; cache eviction {cache_policy:?}; READY (classifier loaded and warmed)",
         server.local_addr()
+    );
+
+    // HTTP server for health and metrics endpoints, replacing the tcpSocket
+    // K8s probe workaround on the gRPC port. The classifier is loaded and
+    // warmed at this point, so readiness starts true.
+    let http_listen =
+        env::var("LLM_D_SC_HTTP_LISTEN").unwrap_or_else(|_| DEFAULT_HTTP_LISTEN.to_string());
+    let readiness = SharedReadiness::new(true);
+    let http = HttpServer::spawn(&http_listen, server.metrics(), readiness)?;
+    eprintln!(
+        "llm-d-sc: http server bound {http_listen} -> {}; /healthz, /readyz, /metrics",
+        http.local_addr()
     );
 
     // Periodically log the per-stage latency DECOMPOSITION.
@@ -103,10 +153,57 @@ fn main() -> io::Result<()> {
         })
         .expect("metrics log thread must spawn");
 
-    // Keep the serving runtime alive for the process lifetime. The
-    // `ClassifyServer` owns the Tokio runtime that serves gRPC; holding it
-    // (and blocking on a channel that never receives) keeps the process up.
-    let (_tx, rx) = std::sync::mpsc::channel::<()>();
-    let _ = rx.recv();
+    // On SIGTERM, mark readiness false, stop new admission, and drain accepted
+    // RPCs and inference work within the pod's termination grace period.
+    let grace = env::var(SHUTDOWN_GRACE_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds <= 3600)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_SHUTDOWN_GRACE);
+    let report = server.wait_for_shutdown_signal(grace)?;
+    if report.completed() {
+        eprintln!("llm-d-sc: graceful shutdown completed");
+    } else {
+        eprintln!(
+            "llm-d-sc: shutdown grace expired before all work drained (server_stopped={}, workers_joined={})",
+            report.server_stopped, report.workers_joined
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "shutdown grace expired before all work drained",
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u007_omitted_cache_policy_defaults_to_fifo() {
+        assert_eq!(parse_cache_policy(None).unwrap(), CacheEvictionPolicy::Fifo);
+    }
+
+    #[test]
+    fn u007_explicit_cache_policies_parse() {
+        assert_eq!(
+            parse_cache_policy(Some("fifo")).unwrap(),
+            CacheEvictionPolicy::Fifo
+        );
+        assert_eq!(
+            parse_cache_policy(Some("lru")).unwrap(),
+            CacheEvictionPolicy::Lru
+        );
+    }
+
+    #[test]
+    fn u007_invalid_cache_policy_is_actionable() {
+        let error = parse_cache_policy(Some("random")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains(CACHE_EVICTION_ENV));
+        assert!(message.contains("expected 'fifo' or 'lru'"));
+    }
 }

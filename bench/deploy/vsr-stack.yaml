@@ -1,0 +1,47 @@
+# llm-d-sc exposed over vLLM Semantic Router's http_classify contract.
+#
+# vSR classifies in-process via its own Candle binding, but supports remote
+# heads: a classifier declared `type: sequence_classifier` backed by an endpoint
+# speaking POST /classify {"inputs": "..."} -> [{"label","score"}, ...].
+# The adapter is transport translation only -- gRPC in, JSON out, labels and
+# scores passed through untouched, so llm-d-sc's taxonomy revision still means
+# something on the far side.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vsr-adapter, labels: {app: vsr-adapter, component: vsr}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: vsr-adapter}}
+  template:
+    metadata: {labels: {app: vsr-adapter, component: vsr}}
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {component: driver}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: adapter
+          image: debian:bookworm-slim
+          command: ["/work/bin/llm-d-sc-vsr-adapter"]
+          env:
+            - {name: LLM_D_SC_ENDPOINT, value: "http://llm-d-sc.scbench.svc.cluster.local:50051"}
+            - {name: VSR_ADAPTER_LISTEN, value: "0.0.0.0:8080"}
+          ports: [{containerPort: 8080, name: http}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          readinessProbe:
+            httpGet: {path: /health, port: 8080}
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits: {cpu: "8", memory: 8Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-rwx}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vsr-adapter}
+spec:
+  selector: {app: vsr-adapter}
+  ports: [{name: http, port: 8080, targetPort: 8080}]

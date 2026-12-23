@@ -27,7 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::cache::{
-    identity_tag, CacheKey, CachePath, NoopSemanticCache, SemanticCache, SharedCache,
+    identity_tag, CacheEvictionPolicy, CacheKey, CachePath, NoopSemanticCache, SemanticCache,
+    SharedCache,
 };
 use crate::metrics::{LatencyStage, Metrics};
 use crate::ranker::{anchor_rank, cosine_rank, AnchorSet, Prototype};
@@ -202,6 +203,24 @@ pub trait ClassifierRuntime {
     /// lookup never repeats it.
     fn embed(&self, input: &ClassificationInput) -> Result<Embedding, ClassifyError>;
 
+    /// Embed independent inputs, returning one outcome per input in order.
+    /// Backends without a batch implementation retain their serial behavior.
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        inputs.iter().map(|input| self.embed(input)).collect()
+    }
+
+    /// Classify independent requests. The executor calls this only for work
+    /// already queued; implementations must preserve cardinality and order.
+    fn classify_batch(
+        &self,
+        inputs: Vec<ClassificationInput>,
+    ) -> Vec<Result<ClassificationResult, ClassifyError>> {
+        inputs
+            .into_iter()
+            .map(|input| self.classify(input))
+            .collect()
+    }
+
     /// Rank a previously-computed `embedding` into typed semantic evidence.
     fn rank(
         &self,
@@ -347,6 +366,11 @@ where
         Self::with_metrics(runtime, Metrics::new())
     }
 
+    /// Build a service core with an explicit stored-entry eviction policy.
+    pub fn with_cache_policy(runtime: R, policy: CacheEvictionPolicy) -> Self {
+        Self::with_metrics_and_cache_policy(runtime, Metrics::new(), policy)
+    }
+
     /// Build a service core whose cache and hit/miss/total/queue metrics record
     /// into the CALLER-SUPPLIED [`Metrics`] handle, so the backend's own
     /// tokenize/forward stage recording can share the same registry. The L2
@@ -354,10 +378,38 @@ where
     /// so behaviour is UNCHANGED unless a semantic cache is opted into via
     /// [`ServiceCore::with_semantic_cache`].
     pub fn with_metrics(runtime: R, metrics: Metrics) -> Self {
+        Self::with_metrics_and_cache_policy(runtime, metrics, CacheEvictionPolicy::Fifo)
+    }
+
+    /// Build a service core with caller-supplied metrics and an explicit cache
+    /// eviction policy. Single-flight remains owned by [`SharedCache`].
+    pub fn with_metrics_and_cache_policy(
+        runtime: R,
+        metrics: Metrics,
+        policy: CacheEvictionPolicy,
+    ) -> Self {
+        Self::with_cache(runtime, metrics, SharedCache::with_policy(policy))
+    }
+
+    /// Build a service core with a supplied cache. This permits bounded,
+    /// small-capacity construction in policy tests without weakening the
+    /// production default capacity.
+    pub fn with_cache(runtime: R, metrics: Metrics, cache: SharedCache) -> Self {
+        Self::with_cache_and_semantic(runtime, metrics, cache, Arc::new(NoopSemanticCache))
+    }
+
+    /// Build a service core with explicit L1 exact-cache storage and L2
+    /// semantic-cache implementations.
+    pub fn with_cache_and_semantic(
+        runtime: R,
+        metrics: Metrics,
+        cache: SharedCache,
+        semantic: Arc<dyn SemanticCache>,
+    ) -> Self {
         ServiceCore {
             runtime: Arc::new(runtime),
-            cache: SharedCache::new(),
-            semantic: Arc::new(NoopSemanticCache),
+            cache,
+            semantic,
             prefilter: Arc::new(crate::cache::text::NoopTextCache),
             metrics,
         }
@@ -369,13 +421,7 @@ where
         metrics: Metrics,
         semantic: Arc<dyn SemanticCache>,
     ) -> Self {
-        ServiceCore {
-            runtime: Arc::new(runtime),
-            cache: SharedCache::new(),
-            semantic,
-            prefilter: Arc::new(crate::cache::text::NoopTextCache),
-            metrics,
-        }
+        Self::with_cache_and_semantic(runtime, metrics, SharedCache::new(), semantic)
     }
 
     /// Build a service core with an explicit L0 text prefilter.
@@ -396,6 +442,11 @@ where
             prefilter,
             metrics,
         }
+    }
+
+    /// The stored-entry eviction policy selected for this core.
+    pub fn cache_policy(&self) -> CacheEvictionPolicy {
+        self.cache.policy()
     }
 
     /// A SHARED handle to the core's metrics registry.
@@ -427,6 +478,11 @@ where
         self.runtime.embed(input)
     }
 
+    /// Delegates batching to the raw backend, just as `embed` does.
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        self.runtime.embed_batch(inputs)
+    }
+
     /// Delegates to the wrapped runtime's `rank`.
     fn rank(
         &self,
@@ -434,6 +490,89 @@ where
         input: &ClassificationInput,
     ) -> Result<ClassificationResult, ClassifyError> {
         self.runtime.rank(embedding, input)
+    }
+
+    fn classify_batch(
+        &self,
+        inputs: Vec<ClassificationInput>,
+    ) -> Vec<Result<ClassificationResult, ClassifyError>> {
+        let meta = self.runtime.metadata();
+        let tag = identity_tag(meta.cache_identity());
+        let mut output = vec![None; inputs.len()];
+        let mut live = Vec::new();
+        let mut indices = Vec::new();
+        let mut keys = Vec::new();
+        for (i, mut input) in inputs.into_iter().enumerate() {
+            if input.context_completeness == ContextCompleteness::Delta {
+                output[i] = Some(Ok(insufficient_context_abstention(meta.clone())));
+                continue;
+            }
+            input.text = input.text.trim().to_string();
+            let (c, m, t, x, digest) = meta.cache_identity();
+            keys.push(CacheKey::new_with_artifact_digest(
+                c,
+                m,
+                t,
+                x,
+                &input.text,
+                digest,
+            ));
+            indices.push(i);
+            live.push(input);
+        }
+        let cached = self.cache.classify_batch(keys, |leaders| {
+            let mut outcomes = vec![None; leaders.len()];
+            let mut misses = Vec::new();
+            let mut miss_indices = Vec::new();
+            for (j, &i) in leaders.iter().enumerate() {
+                let sig = crate::prefilter::signature(&live[i].text);
+                if let Some(hit) = self.prefilter.lookup(&sig, &tag) {
+                    outcomes[j] = Some(Ok(hit));
+                } else {
+                    misses.push(live[i].clone());
+                    miss_indices.push(j);
+                }
+            }
+            if !misses.is_empty() {
+                let embeddings = self.runtime.embed_batch(&misses);
+                if embeddings.len() != misses.len() {
+                    for j in miss_indices {
+                        outcomes[j] = Some(Err(ClassifyError::Unavailable(
+                            "batch runtime returned wrong embedding count".into(),
+                        )));
+                    }
+                } else {
+                    for ((input, embedding), j) in misses.iter().zip(embeddings).zip(miss_indices) {
+                        outcomes[j] = Some(embedding.and_then(|embedding| {
+                            if let Some(hit) = self.semantic.lookup(&embedding, &tag) {
+                                return Ok(hit);
+                            }
+                            let result = self.runtime.rank(&embedding, input)?;
+                            self.semantic.insert(&embedding, &result, &tag);
+                            let sig = crate::prefilter::signature(&input.text);
+                            self.prefilter.insert(&sig, &result, &tag);
+                            Ok(result)
+                        }));
+                    }
+                }
+            }
+            outcomes
+                .into_iter()
+                .map(|r| r.expect("every leader has an outcome"))
+                .collect()
+        });
+        for (i, (result, path)) in indices.into_iter().zip(cached) {
+            match path {
+                CachePath::Hit => self.metrics.record_cache_hit(),
+                CachePath::Miss => self.metrics.record_cache_miss(),
+                CachePath::Coalesced => self.metrics.record_cache_coalesced(),
+            }
+            output[i] = Some(result);
+        }
+        output
+            .into_iter()
+            .map(|r| r.expect("every input has an outcome"))
+            .collect()
     }
 
     /// Classify `input` through the shared core: versioned cache -> single-flight
@@ -558,6 +697,17 @@ pub struct CandleClassifier {
 
 impl CandleClassifier {
     /// Build a Candle classifier from a resident embedder and the prototype set.
+    /// Which executor is resident behind this classifier.
+    ///
+    /// Exposed so startup can report the TRUTH rather than a hardcoded string.
+    /// A server that announces "Candle" while serving ONNX (or vice versa) makes
+    /// a silently-skipped backend indistinguishable from a working one -- the
+    /// same failure shape as the silent anchor fallback that once served a whole
+    /// campaign on the wrong taxonomy.
+    pub fn engine(&self) -> &'static str {
+        self.embedder.engine()
+    }
+
     pub fn new(embedder: crate::embedding::Embedder, prototypes: Vec<Prototype>) -> Self {
         Self::with_metrics(embedder, prototypes, Metrics::new())
     }
@@ -764,6 +914,53 @@ impl ClassifierRuntime for CandleClassifier {
         Ok(Embedding::with_logits(vector, logits))
     }
 
+    fn embed_batch(&self, inputs: &[ClassificationInput]) -> Vec<Result<Embedding, ClassifyError>> {
+        if inputs.len() <= 1 {
+            return inputs.iter().map(|input| self.embed(input)).collect();
+        }
+        let mut output = vec![None; inputs.len()];
+        let mut ids = Vec::new();
+        let mut indices = Vec::new();
+        for (i, input) in inputs.iter().enumerate() {
+            let start = std::time::Instant::now();
+            self.tokenizer_calls.fetch_add(1, Ordering::SeqCst);
+            let tokens = self.embedder.tokenize(input.text.trim());
+            self.metrics
+                .record_stage(LatencyStage::Tokenize, start.elapsed());
+            match tokens {
+                Ok(tokens) => {
+                    ids.push(tokens);
+                    indices.push(i);
+                }
+                Err(error) => output[i] = Some(Err(ClassifyError::Embedding(error.to_string()))),
+            }
+        }
+        if !ids.is_empty() {
+            let start = std::time::Instant::now();
+            self.forward_calls.fetch_add(1, Ordering::SeqCst);
+            let result = self.embedder.embed_and_classify_batch(ids);
+            let elapsed = start.elapsed();
+            match result {
+                Ok(embeddings) => {
+                    for (i, (vector, logits)) in indices.into_iter().zip(embeddings) {
+                        self.metrics.record_stage(LatencyStage::Forward, elapsed);
+                        output[i] = Some(Ok(Embedding::with_logits(vector, logits)));
+                    }
+                }
+                Err(error) => {
+                    for i in indices {
+                        self.metrics.record_stage(LatencyStage::Forward, elapsed);
+                        output[i] = Some(Err(ClassifyError::Embedding(error.to_string())));
+                    }
+                }
+            }
+        }
+        output
+            .into_iter()
+            .map(|r| r.expect("every input has an outcome"))
+            .collect()
+    }
+
     /// Rank a previously-computed embedding against the resident taxonomy (or
     /// the synthetic fallback). No tokenizer/forward counters increment here —
     /// they belong to the embed stage.
@@ -782,7 +979,7 @@ impl ClassifierRuntime for CandleClassifier {
         // are legitimate artifacts, not a legacy mode.
         if let (Some(logits), Some(labels)) = (embedding.logits.as_ref(), self.embedder.labels()) {
             if logits.len() == labels.len() {
-                return self.rank_from_head(logits, labels);
+                return Self::rank_from_head(logits, labels, self.taxonomy.as_deref());
             }
             // A head whose width disagrees with its label map cannot be
             // interpreted at all: column i would name the wrong class. Fall
@@ -851,9 +1048,9 @@ impl CandleClassifier {
     /// while every calibration, risk-coverage and abstention threshold computed
     /// downstream ran on nonsense. A score leaving here is a probability.
     fn rank_from_head(
-        &self,
         logits: &[f32],
         labels: &[String],
+        taxonomy: Option<&ResidentTaxonomy>,
     ) -> Result<ClassificationResult, ClassifyError> {
         let probs = crate::head::softmax(logits);
         let mut ranked: Vec<RankedSignal> = labels
@@ -872,26 +1069,23 @@ impl CandleClassifier {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        if let Some(t) = self.taxonomy.as_ref() {
-            if t.top_k > 0 && ranked.len() > t.top_k {
-                ranked.truncate(t.top_k);
-            }
-        }
-        let (classifier_id, model_revision, taxonomy_revision, tokenizer_revision) =
-            match self.taxonomy.as_ref() {
-                Some(t) => (
-                    t.classifier_id.clone(),
-                    t.model_revision.clone(),
-                    t.taxonomy_revision.clone(),
-                    t.tokenizer_revision.clone(),
-                ),
-                None => (
-                    CLASSIFIER_ID.to_string(),
-                    MODEL_REVISION.to_string(),
-                    TAXONOMY_REVISION.to_string(),
-                    TOKENIZER_REVISION.to_string(),
-                ),
-            };
+        // top_k controls nearest-anchor averaging only. A head returns every
+        // class so callers receive the complete probability distribution.
+        let (classifier_id, model_revision, taxonomy_revision, tokenizer_revision) = match taxonomy
+        {
+            Some(t) => (
+                t.classifier_id.clone(),
+                t.model_revision.clone(),
+                t.taxonomy_revision.clone(),
+                t.tokenizer_revision.clone(),
+            ),
+            None => (
+                CLASSIFIER_ID.to_string(),
+                MODEL_REVISION.to_string(),
+                TAXONOMY_REVISION.to_string(),
+                TOKENIZER_REVISION.to_string(),
+            ),
+        };
         Ok(ClassificationResult {
             classifier_id,
             model_revision,
@@ -1117,6 +1311,50 @@ fn load_prototypes<P: AsRef<std::path::Path>>(path: P) -> Vec<Prototype> {
 mod tests {
     use super::*;
 
+    /// U-064/U-065: head ranking covers all classes even when the anchor
+    /// neighbour count is smaller, with probabilities and deterministic ties.
+    #[test]
+    fn u064_head_ranking_preserves_all_classes_beyond_anchor_top_k() {
+        let taxonomy = ResidentTaxonomy {
+            classifier_id: "complexity".into(),
+            signal: "complexity".into(),
+            taxonomy_revision: "taxonomy-v1".into(),
+            model_revision: "model-v1".into(),
+            tokenizer_revision: "tokenizer-v1".into(),
+            artifact_digest: None,
+            top_k: 3,
+            anchors: Vec::new(),
+        };
+        let labels = ["SIMPLE", "REASONING", "MEDIUM", "COMPLEX"].map(String::from);
+        let result =
+            CandleClassifier::rank_from_head(&[2.0, 0.0, 0.0, 1.0], &labels, Some(&taxonomy))
+                .expect("head ranking must succeed");
+        assert_eq!(
+            result
+                .ranked
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["SIMPLE", "COMPLEX", "MEDIUM", "REASONING"],
+            "anchor top_k must not remove classes from the head distribution"
+        );
+        assert!(result.ranked.iter().all(|r| (0.0..=1.0).contains(&r.score)));
+        let sum: f64 = result.ranked.iter().map(|r| r.score).sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-6,
+            "probabilities must sum to one: {sum}"
+        );
+        assert!(result
+            .ranked
+            .windows(2)
+            .all(|pair| pair[0].score >= pair[1].score));
+        assert_eq!(result.status, ClassifyStatus::Ok);
+        assert_eq!(result.classifier_id, taxonomy.classifier_id);
+        assert_eq!(result.model_revision, taxonomy.model_revision);
+        assert_eq!(result.tokenizer_revision, taxonomy.tokenizer_revision);
+        assert_eq!(result.taxonomy_revision, taxonomy.taxonomy_revision);
+    }
+
     /// U-070 (AC-006/AC-010): the typed result must carry ranked semantic
     /// signals with scores and revision fingerprint fields, and MUST NOT contain
     /// any route/endpoint field (AC-010). The deterministic pipeline classifies
@@ -1216,6 +1454,42 @@ mod tests {
             snapshot.cache_coalesced, 0,
             "delta context must not join a cache flight"
         );
+    }
+
+    #[test]
+    fn i033_service_core_uses_the_supplied_lru_cache() {
+        let cache = SharedCache::with_capacity_and_policy(2, CacheEvictionPolicy::Lru);
+        let core = ServiceCore::with_cache(
+            ClassifyService::from_synthetic_fixtures(),
+            Metrics::new(),
+            cache,
+        );
+        let input = |text: &str| ClassificationInput {
+            text: text.to_string(),
+            requested_signals: vec!["sensitivity".to_string()],
+            session_metadata: HashMap::new(),
+            context_completeness: ContextCompleteness::Full,
+        };
+
+        core.classify(input("first prompt")).unwrap();
+        core.classify(input("second prompt")).unwrap();
+        core.classify(input("first prompt")).unwrap();
+        core.classify(input("third prompt")).unwrap();
+        assert_eq!(core.forward_count(), 3);
+
+        core.classify(input("second prompt")).unwrap();
+        assert_eq!(
+            core.forward_count(),
+            4,
+            "the core must use LRU and recompute its least recently used entry"
+        );
+        assert_eq!(core.cache_policy(), CacheEvictionPolicy::Lru);
+    }
+
+    #[test]
+    fn u007_service_core_existing_constructors_default_to_fifo() {
+        let core = ServiceCore::new(ClassifyService::from_synthetic_fixtures());
+        assert_eq!(core.cache_policy(), CacheEvictionPolicy::Fifo);
     }
 
     /// The real Candle embedder+ranker path implementing [`ClassifierRuntime`].

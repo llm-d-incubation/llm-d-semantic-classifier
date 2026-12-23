@@ -1,0 +1,40 @@
+[
+  {
+    "node": "gd91e84",
+    "label": "intel-8562Y+-amx",
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+    "amx_int8": true,
+    "pod": "llm-d-sc-onnx-c8969c976-mzhnn",
+    "offered_rate": 2000,
+    "concurrency": 1024,
+    "server_cls_per_sec": null,
+    "client_rps": 734.7129781560942,
+    "completed": 25715,
+    "errors": 57829,
+    "shed_pct": 69.2,
+    "mean_ms": 348.0101372794861,
+    "p50_ms": 347.25415300000003,
+    "p90_ms": 378.44227600000005,
+    "p99_ms": 401.706639,
+    "run_nonce": 1791988009795429218
+  },
+  {
+    "node": "gff1776",
+    "label": "amd-epyc-9274F",
+    "cpu_model": "AMD EPYC 9274F 24-Core Processor",
+    "amx_int8": false,
+    "pod": "llm-d-sc-onnx-6787d5c9cb-29p4b",
+    "offered_rate": 2000,
+    "concurrency": 1024,
+    "server_cls_per_sec": null,
+    "client_rps": 818.8557546158881,
+    "completed": 28660,
+    "errors": 54043,
+    "shed_pct": 65.3,
+    "mean_ms": 312.10601868635416,
+    "p50_ms": 311.50446,
+    "p90_ms": 337.86656,
+    "p99_ms": 356.426388,
+    "run_nonce": 1791988109523400602
+  }
+]

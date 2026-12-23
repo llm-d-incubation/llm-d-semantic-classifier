@@ -1,0 +1,125 @@
+{
+ "version": "1.0",
+ "truncation": {
+  "direction": "Right",
+  "max_length": 32,
+  "strategy": "LongestFirst",
+  "stride": 0
+ },
+ "padding": {
+  "strategy": "BatchLongest",
+  "direction": "Right",
+  "pad_to_multiple_of": null,
+  "pad_id": 0,
+  "pad_type_id": 0,
+  "pad_token": "[PAD]"
+ },
+ "added_tokens": [],
+ "normalizer": {
+  "type": "BertNormalizer",
+  "clean_text": true,
+  "handle_chinese_chars": true,
+  "strip_accents": null,
+  "lowercase": true
+ },
+ "pre_tokenizer": {
+  "type": "BertPreTokenizer"
+ },
+ "post_processor": {
+  "type": "TemplateProcessing",
+  "single": [
+   {
+    "SpecialToken": {
+     "id": "[CLS]",
+     "type_id": 0
+    }
+   },
+   {
+    "Sequence": {
+     "id": "A",
+     "type_id": 0
+    }
+   },
+   {
+    "SpecialToken": {
+     "id": "[SEP]",
+     "type_id": 0
+    }
+   }
+  ],
+  "pair": [],
+  "special_tokens": {
+   "[CLS]": {
+    "id": "[CLS]",
+    "ids": [
+     2
+    ],
+    "tokens": [
+     "[CLS]"
+    ]
+   },
+   "[SEP]": {
+    "id": "[SEP]",
+    "ids": [
+     3
+    ],
+    "tokens": [
+     "[SEP]"
+    ]
+   }
+  }
+ },
+ "decoder": {
+  "type": "WordPiece",
+  "prefix": "##",
+  "cleanup": true
+ },
+ "model": {
+  "type": "WordPiece",
+  "unk_token": "[UNK]",
+  "continuing_subword_prefix": "##",
+  "max_input_chars_per_word": 100,
+  "vocab": {
+   "[PAD]": 0,
+   "[UNK]": 1,
+   "[CLS]": 2,
+   "[SEP]": 3,
+   "[MASK]": 4,
+   "t0": 5,
+   "t1": 6,
+   "t2": 7,
+   "t3": 8,
+   "t4": 9,
+   "t5": 10,
+   "t6": 11,
+   "t7": 12,
+   "t8": 13,
+   "t9": 14,
+   "t10": 15,
+   "t11": 16,
+   "t12": 17,
+   "t13": 18,
+   "t14": 19,
+   "t15": 20,
+   "t16": 21,
+   "t17": 22,
+   "t18": 23,
+   "t19": 24,
+   "t20": 25,
+   "t21": 26,
+   "t22": 27,
+   "t23": 28,
+   "t24": 29,
+   "t25": 30,
+   "t26": 31,
+   "t27": 32,
+   "t28": 33,
+   "t29": 34,
+   "t30": 35,
+   "t31": 36,
+   "t32": 37,
+   "t33": 38,
+   "t34": 39
+  }
+ }
+}

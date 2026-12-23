@@ -1,0 +1,214 @@
+# Praxis + endpoint simulators on WALDORF, deployed ALONGSIDE the standing v0.2
+# environment rather than repointing it.
+#
+# Cloned from bench/deploy/praxis-stack.yaml with three changes: the filter
+# points at llm-d-sc-onnx-headless (the ONNX classifier staged from ARO), every
+# object carries an -onnx suffix so nothing collides, and the out-of-disk node
+# gd91fda is excluded. The route table is the COST taxonomy
+# (MINIMAL/LOW -> small, MODERATE/HIGH -> large), NOT the 32-cluster TIER00-31
+# table the standing praxis-config-lb uses -- that is a different experiment.
+#
+# The PVC is bench-workspace here, not ARO's bench-rwx -- the first clone of
+# this manifest kept the ARO name and every pod sat Pending with
+# "persistentvolumeclaim bench-rwx not found".
+#
+# Endpoint simulators are MY asyncio mocks (5 ms / 200 ms, returning X-Tier),
+# not waldorf's vcr-* mocks: those run MOCK_TTFT_MS=0 and emit no tier header,
+# so routing would not be readable and the arm would not be comparable to ARO.
+# Praxis gateway + two latency-separated endpoint simulators.
+#
+# Mirrors the v0.2 round-2 topology: :8080 routes semantically via the llm_d_sc
+# filter, :8081 is an identical chain with a STATIC router. The delta between
+# the two ports is the cost of deciding semantically -- which is the only way
+# to separate classification cost from gateway cost.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: praxis-config-onnx}
+data:
+  praxis.yaml: |
+    admin: {address: "0.0.0.0:9901", verbose: false}
+    # allow_root: Praxis refuses to run as root and exits with "Use a reverse
+    # proxy or socket activation". On OpenShift (ARO) the restricted-v2 SCC
+    # assigns an arbitrary non-root UID so this never arose; vanilla Kubernetes
+    # runs the container as root by default. Bench-only override on an
+    # internal listener, which is why allow_public_admin is already set.
+    insecure_options: {allow_public_admin: true, allow_root: true}
+    listeners:
+      - {name: http,     address: "0.0.0.0:8080", filter_chains: [ai-routing]}
+      - {name: baseline, address: "0.0.0.0:8081", filter_chains: [baseline]}
+    filter_chains:
+      - name: ai-routing
+        filters:
+          - filter: request_id
+          - filter: llm_d_sc
+            # HEADLESS service + balance_endpoints, not the ClusterIP.
+            #
+            # Against the ClusterIP the filter holds ONE lazily-connected HTTP/2
+            # channel; kube-proxy balances at connect time, so a multiplexed
+            # channel pins to a single pod forever. Measured here at 3 replicas:
+            # one pod served 143,598 classifications and the other two served
+            # ZERO, and scaling 1->2->3 moved throughput 487 -> 500 -> 500/s.
+            # The headless name resolves to the pod IPs, and balance_endpoints
+            # spreads across them.
+            # ClusterIP, and NO balance_endpoints -- deliberate, not an oversight.
+            #
+            # The praxis binary staged on Waldorf is 0.5.2 and REJECTS
+            # `balance_endpoints` and `resolve_interval_ms` ("unknown field").
+            # That is the PRE-FIX version: it predates the client-side balancing
+            # added in v0.2 to cure the endpoint-pinning defect.
+            #
+            # So this arm cannot measure fixed-Praxis here. What it CAN measure is
+            # more useful: whether the ORIGINAL v0.2 pinning defect reproduces on
+            # different silicon, a different kube-proxy and a different Kubernetes
+            # distribution. The ClusterIP is used precisely because that is the
+            # condition the defect depends on -- kube-proxy balances once at
+            # connect time and the multiplexed HTTP/2 channel rides it forever.
+            endpoint: "llm-d-sc-onnx.cnuland-dev.svc.cluster.local:50051"
+            default_cluster: small
+            timeout_ms: 1000
+            routes:
+              - {label: MINIMAL,  cluster: small}
+              - {label: LOW,      cluster: small}
+              - {label: MODERATE, cluster: large}
+              - {label: HIGH,     cluster: large}
+          - filter: load_balancer
+            clusters:
+              - {name: small, endpoints: ["ep-small-onnx.cnuland-dev.svc.cluster.local:8000"]}
+              - {name: large, endpoints: ["ep-large-onnx.cnuland-dev.svc.cluster.local:8000"]}
+      # Identical to ai-routing EXCEPT the cluster is chosen statically. The
+      # delta between :8080 and :8081 is therefore the cost of deciding
+      # semantically -- classification plus the filter's round trip -- with
+      # gateway and endpoint cost held constant. Praxis refuses a chain whose
+      # load_balancer has no cluster-selecting filter before it, which is how
+      # the first version of this config failed validation at startup.
+      - name: baseline
+        filters:
+          - filter: request_id
+          - filter: router
+            routes:
+              - path_prefix: "/"
+                cluster: small
+          - filter: load_balancer
+            clusters:
+              - {name: small, endpoints: ["ep-small-onnx.cnuland-dev.svc.cluster.local:8000"]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: praxis-onnx, labels: {app: praxis-onnx, component: gateway}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: praxis-onnx}}
+  template:
+    metadata: {labels: {app: praxis-onnx, component: gateway}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["gd91fda"]
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {component: driver}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: praxis
+          image: debian:bookworm-slim
+          command: ["/work/bin/praxis","--config","/cfg/praxis.yaml"]
+          ports: [{containerPort: 8080},{containerPort: 8081},{containerPort: 9901}]
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: cfg, mountPath: /cfg}
+          resources:
+            requests: {cpu: "8", memory: 4Gi}
+            limits:   {cpu: "16", memory: 8Gi}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}
+        - {name: cfg, configMap: {name: praxis-config-onnx}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: praxis-onnx}
+spec:
+  selector: {app: praxis-onnx}
+  ports:
+    - {name: ai,       port: 8080, targetPort: 8080}
+    - {name: baseline, port: 8081, targetPort: 8081}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ep-small-onnx, labels: {app: ep-small-onnx, component: endpoint}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ep-small-onnx}}
+  template:
+    metadata: {labels: {app: ep-small-onnx, component: endpoint}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["gd91fda"]
+      containers:
+        - name: ep
+          image: docker.io/library/python:3.11-slim
+          command: ["python3","/work/sim/endpoint.py"]
+          env:
+            - {name: TIER, value: "small"}
+            - {name: MOCK_TTFT_MS, value: "5"}
+            - {name: PORT, value: "8000"}
+          ports: [{containerPort: 8000}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {cpu: "8", memory: 4Gi}}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ep-small-onnx}
+spec:
+  selector: {app: ep-small-onnx}
+  ports: [{port: 8000, targetPort: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ep-large-onnx, labels: {app: ep-large-onnx, component: endpoint}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ep-large-onnx}}
+  template:
+    metadata: {labels: {app: ep-large-onnx, component: endpoint}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["gd91fda"]
+      containers:
+        - name: ep
+          image: docker.io/library/python:3.11-slim
+          command: ["python3","/work/sim/endpoint.py"]
+          env:
+            - {name: TIER, value: "large"}
+            - {name: MOCK_TTFT_MS, value: "200"}
+            - {name: PORT, value: "8000"}
+          ports: [{containerPort: 8000}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          resources: {requests: {cpu: "4", memory: 2Gi}, limits: {cpu: "8", memory: 4Gi}}
+      volumes:
+        - {name: work, persistentVolumeClaim: {claimName: bench-workspace}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ep-large-onnx}
+spec:
+  selector: {app: ep-large-onnx}
+  ports: [{port: 8000, targetPort: 8000}]

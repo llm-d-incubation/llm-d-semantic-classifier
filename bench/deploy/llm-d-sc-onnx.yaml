@@ -1,0 +1,86 @@
+# llm-d-sc under test, candle vs ONNX. Mirrors
+# llm-d-sc-v0.2-benchmarking/deploy/manifests/10-llm-d-sc.yaml so the arms are
+# comparable to the v0.2 datasheet rather than to a freshly invented setup.
+#
+# The campaign varies ONE thing between arms -- the executor -- and nothing
+# else. Workers, CPU limit, classifier and cache are pinned to the datasheet's
+# shape so a difference can only be the backend:
+#
+#   LLM_D_SC_DISABLE_ONNX=1   -> candle          (the v0.2 baseline)
+#   unset, onnx/model.onnx    -> onnxruntime     fp32
+#   unset, onnx/model_int8    -> onnxruntime/int8
+#
+# The binary runs off the shared workspace so every replica is byte-identical
+# and a rebuild needs no registry round-trip, exactly as v0.2 did.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-d-sc-onnx
+  labels: {app: llm-d-sc-onnx, component: target}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: llm-d-sc-onnx}}
+  template:
+    metadata:
+      labels: {app: llm-d-sc-onnx, component: target}
+    spec:
+      # Target and driver MUST land on different nodes. Co-locating them was
+      # the flaw the corrected v0.2 campaign existed to remove: a driver
+      # sharing a kernel with its target contends for the same softirq/NIC
+      # budget and the arm measures the contention, not the classifier.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {component: driver}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: llm-d-sc
+          image: debian:bookworm-slim
+          command: ["/work/bin/llm-d-sc-server"]
+          env:
+            - {name: LLM_D_SC_MODEL_DIR,  value: /work/models/cost}
+            - {name: LLM_D_SC_CLASSIFIER, value: cost}
+            - {name: LLM_D_SC_LISTEN,     value: "0.0.0.0:50051"}
+            # 16 workers / 16 CPU: the datasheet's per-replica shape. Note
+            # default_worker_width() caps at 4, so raising the CPU limit alone
+            # cannot widen the pool -- the env var must be set explicitly.
+            - {name: LLM_D_SC_INFERENCE_WORKERS, value: "16"}
+            - {name: LLM_D_SC_CACHE,      value: "exact"}
+            # Emit counters every second so throughput can be sampled as a RATE.
+            # A delta over an assumed window overstated throughput by up to 3.6x
+            # earlier in this project; this is the fix.
+            - {name: LLM_D_SC_METRICS_LOG_SECS, value: "1"}
+            # Resolved at runtime, so a missing library degrades to candle with
+            # a log line instead of aborting the process.
+            - {name: ORT_DYLIB_PATH, value: /work/lib/libonnxruntime.so}
+            - {name: RAYON_NUM_THREADS, value: "1"}
+          ports: [{containerPort: 50051, name: grpc}]
+          volumeMounts: [{name: work, mountPath: /work}]
+          readinessProbe:
+            tcpSocket: {port: 50051}
+            initialDelaySeconds: 5
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "16", memory: 8Gi}
+            limits:   {cpu: "16", memory: 16Gi}
+      volumes:
+        - name: work
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-d-sc-onnx
+spec:
+  selector: {app: llm-d-sc-onnx}
+  ports: [{name: grpc, port: 50051, targetPort: 50051}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-d-sc-onnx-headless
+spec:
+  clusterIP: None
+  selector: {app: llm-d-sc-onnx}
+  ports: [{name: grpc, port: 50051, targetPort: 50051}]

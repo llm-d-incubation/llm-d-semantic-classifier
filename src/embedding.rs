@@ -41,6 +41,19 @@ pub enum EmbeddingError {
     /// and a service that started anyway would answer confidently with wrong
     /// embeddings.
     UnsupportedRopeScaling(String),
+
+    /// The tokenizer declares a padding strategy this build cannot honour.
+    ///
+    /// Refused for the same reason as `UnsupportedRopeScaling`: `embed_ids`
+    /// receives only IDs and cannot tell a `[PAD]` from a real token, so a
+    /// `Fixed`-padding ModelCar would be served with an all-ones mask that
+    /// attends to padding and pools it in -- 0.18 per component, silent, and
+    /// indistinguishable from "this classifier is just bad".
+    UnsupportedPadding(String),
+
+    /// The ONNX Runtime backend failed to load or run.
+    #[cfg(feature = "onnx")]
+    Onnx(crate::onnx::OnnxError),
 }
 
 impl std::fmt::Display for EmbeddingError {
@@ -61,11 +74,25 @@ impl std::fmt::Display for EmbeddingError {
             EmbeddingError::MissingField(name) => {
                 write!(f, "embedding config missing field: {name}")
             }
+            EmbeddingError::UnsupportedPadding(strategy) => write!(
+                f,
+                "tokenizer declares padding.strategy '{strategy}', which this \
+                 build cannot honour on the ID path. Only 'batchlongest' is \
+                 supported: at batch 1 it pads nothing, so the attention mask \
+                 is correct. A fixed-length padding would be served with an \
+                 all-ones mask, attending to [PAD] and pooling it into every \
+                 embedding -- wrong by ~0.18 per component, and silent."
+            ),
+            #[cfg(feature = "onnx")]
+            EmbeddingError::Onnx(e) => write!(f, "embedding onnx error: {e}"),
         }
     }
 }
 
 impl std::error::Error for EmbeddingError {}
+
+/// One encoder output: normalized embedding and optional raw head logits.
+pub type EmbeddingWithLogits = (Vec<f32>, Option<Vec<f32>>);
 
 /// The embedding dimension contract declared by the resident pooling config.
 ///
@@ -105,6 +132,24 @@ impl EmbeddingContract {
 /// A resident embedder: the real Candle forward over the pinned sensitivity
 /// BERT model, tokenized by the resident [`Tokenizer`].
 ///
+/// Whether `LLM_D_SC_DISABLE_ONNX` actually asks for ONNX to be off.
+///
+/// Reads the VALUE, not merely the variable's existence. A Kubernetes manifest
+/// routinely sets `value: ""` to mean "unset", and `DISABLE=0` plainly means
+/// "not disabled" to anyone reading it -- but an existence check turns both of
+/// those into "disabled", which silently serves candle from an arm that
+/// believes it is measuring ONNX.
+#[cfg(feature = "onnx")]
+fn onnx_disabled() -> bool {
+    match std::env::var("LLM_D_SC_DISABLE_ONNX") {
+        Err(_) => false,
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v.is_empty() || v == "0" || v == "false" || v == "no")
+        }
+    }
+}
+
 /// The `rope_scaling.rope_type` a config declares, if any.
 ///
 /// Read directly rather than through the backbone config, because the whole
@@ -138,13 +183,22 @@ pub enum BackboneKind {
 ///
 /// Dispatch is on the config's `model_type`, the field the HF ecosystem already
 /// uses to select an architecture. Sniffing tensor names would be worse than
-/// useless here: the two architectures share many names, so a mis-detection
+/// useless here: the two architectures share many names, so a misidentification
 /// would load, run, and emit silently wrong embeddings -- the failure shape this
 /// project has already been bitten by once, where argmax survived a broken
 /// transform and only calibration revealed it.
 pub enum Backbone {
     Bert(Box<bert::BertModel>),
     ModernBert(Box<modernbert::ModernBert>),
+    /// The same encoder, executed by ONNX Runtime.
+    ///
+    /// It sits at THIS seam -- not higher up -- deliberately: everything after
+    /// the forward (masked mean pool, L2 normalise, the classification head,
+    /// anchor ranking) is then literally the same code for both engines, so a
+    /// parity failure can only mean the encoder diverged. A parallel pooling
+    /// implementation would make a divergence ambiguous.
+    #[cfg(feature = "onnx")]
+    Onnx(Box<crate::onnx::OnnxBackbone>),
 }
 
 /// A parsed-but-not-yet-loaded ModelCar config.
@@ -239,6 +293,10 @@ impl Backbone {
         match self {
             Backbone::Bert(_) => BackboneKind::Bert,
             Backbone::ModernBert(_) => BackboneKind::ModernBert,
+            // The ONNX graph is an export OF a backbone, not a third
+            // architecture; it reports whatever the config declared.
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(_) => BackboneKind::Bert,
         }
     }
 
@@ -248,6 +306,8 @@ impl Backbone {
             // ModernBert does not expose a device handle; this crate is CPU-only
             // (no cuda feature on candle-core), so the device is known.
             Backbone::ModernBert(_) => &Device::Cpu,
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(_) => &Device::Cpu,
         }
     }
 
@@ -274,6 +334,23 @@ impl Backbone {
                     .to_dtype(DType::F32)
                     .map_err(EmbeddingError::Candle)?;
                 m.forward(input_ids, &mask).map_err(EmbeddingError::Candle)
+            }
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(m) => {
+                let ids: Vec<u32> = input_ids
+                    .flatten_all()
+                    .and_then(|t| t.to_vec1::<u32>())
+                    .map_err(EmbeddingError::Candle)?;
+                let mask: Vec<u32> = attention_mask
+                    .flatten_all()
+                    .and_then(|t| t.to_dtype(DType::U32))
+                    .and_then(|t| t.to_vec1::<u32>())
+                    .map_err(EmbeddingError::Candle)?;
+                let (seq, hidden, data) = m.forward(&ids, &mask).map_err(EmbeddingError::Onnx)?;
+                // Back into a candle Tensor so the shared pooling path is
+                // byte-for-byte the same code the candle backbone feeds.
+                Tensor::from_vec(data, (1, seq, hidden), &Device::Cpu)
+                    .map_err(EmbeddingError::Candle)
             }
         }
     }
@@ -314,11 +391,96 @@ impl Embedder {
             VarBuilder::from_mmaped_safetensors(&[weights.as_ref()], DType::F32, &device)
         }
         .map_err(EmbeddingError::Candle)?;
+        // Prefer an ONNX export when the ModelCar ships one. It is a BUILD
+        // ARTIFACT of the same pinned revision as the safetensors, so this is a
+        // choice of executor, not of model -- and the safetensors path stays
+        // loadable, which is what makes the parity test able to compare them.
+        #[cfg(feature = "onnx")]
+        let model = {
+            // Prefer an INT8 export when the ModelCar ships one.
+            //
+            // Shipping INT8 is a BUILD-TIME decision, not a runtime one: it is
+            // 2.06x on x86 with AMX/AVX512-VNNI and 0.94x on ARM, which has
+            // neither. So the ModelCar built for a target carries the variant
+            // that is right for it, and the loader simply takes what it finds.
+            // Accuracy was measured, not assumed -- 427 gold + 168 contested
+            // prompts, McNemar exact p=0.125 / p=0.453: no significant
+            // difference from fp32. See docs/benchmarks/onnx-ab.md.
+            let onnx_dir = weights.as_ref().parent().map(|d| d.join("onnx"));
+            let onnx_path = onnx_dir.and_then(|d| {
+                [d.join("model_int8.onnx"), d.join("model.onnx")]
+                    .into_iter()
+                    .find(|p| p.exists())
+            });
+            match onnx_path {
+                Some(p) if !onnx_disabled() => {
+                    // One session per inference worker: ONNX Runtime's `Run` is
+                    // not thread safe, so a shared session would serialise every
+                    // forward and cap throughput at 1/latency regardless of pool
+                    // width. Sessions mmap the external weight file, so N
+                    // sessions do not cost N copies of the weights.
+                    let workers = std::env::var("LLM_D_SC_INFERENCE_WORKERS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(4);
+                    let intra = std::env::var("LLM_D_SC_ONNX_INTRA_THREADS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    // The dylib must be EXPLICIT. `ort` aborts the process
+                    // when it cannot dlopen a library -- and this crate builds
+                    // with `panic = "abort"`, so catch_unwind cannot rescue it.
+                    // ONNX is an OPTIONAL accelerator: a missing library must
+                    // degrade to candle, never kill a service that would have
+                    // served fine a moment earlier. Requiring ORT_DYLIB_PATH
+                    // also removes the implicit search of system paths, so
+                    // WHICH library serves is a deployment decision rather than
+                    // whatever dyld happened to find first.
+                    let dylib = std::env::var("ORT_DYLIB_PATH")
+                        .ok()
+                        .filter(|d| std::path::Path::new(d).exists());
+                    match dylib {
+                        None => {
+                            eprintln!(
+                                "llm-d-sc: ONNX export present but ORT_DYLIB_PATH unset \
+                                 or missing; falling back to candle"
+                            );
+                            Backbone::load(vb.clone(), &config)?
+                        }
+                        Some(_) => match crate::onnx::OnnxBackbone::load_tuned(
+                            &p,
+                            workers,
+                            intra,
+                            crate::onnx::Tuning::from_env(),
+                        ) {
+                            Ok(be) => Backbone::Onnx(Box::new(be)),
+                            Err(e) => {
+                                eprintln!(
+                                    "llm-d-sc: ONNX export unusable ({e}); falling back \
+                                     to candle"
+                                );
+                                Backbone::load(vb.clone(), &config)?
+                            }
+                        },
+                    }
+                }
+                _ => Backbone::load(vb.clone(), &config)?,
+            }
+        };
+        #[cfg(not(feature = "onnx"))]
         let model = Backbone::load(vb.clone(), &config)?;
 
         // A head is loaded only when the ModelCar DECLARES one via id2label and
         // its weights are actually present. An embedding-only artifact is
         // legitimate and keeps working on the anchor path.
+        // Refuse a padding strategy we cannot honour, BEFORE serving anything.
+        let tok_raw = fs::read_to_string(tokenizer_path.as_ref()).map_err(EmbeddingError::Io)?;
+        if let Some(strategy) = crate::tokenizer::Tokenizer::padding_strategy(&tok_raw) {
+            if strategy != "batchlongest" {
+                return Err(EmbeddingError::UnsupportedPadding(strategy));
+            }
+        }
+
         let labels = crate::head::LabelMap::from_config(&raw);
         // `classifier_pooling` comes from the checkpoint; CLS is upstream's
         // default and what BERT-family heads use.
@@ -385,6 +547,26 @@ impl Embedder {
     /// Embed an already-tokenized ID sequence: run the model forward and
     /// mean-pool the sequence dimension (masked by the attention mask) into the
     /// final embedding vector.
+    /// Name of the executor actually resident, for A/B and for startup logs.
+    ///
+    /// Without this an operator cannot tell from the outside whether the ONNX
+    /// export was picked up or silently skipped, which is the same class of
+    /// silent fallback that served a whole campaign on the wrong taxonomy.
+    pub fn engine(&self) -> &'static str {
+        match &self.model {
+            Backbone::Bert(_) => "candle/bert",
+            Backbone::ModernBert(_) => "candle/modernbert",
+            #[cfg(feature = "onnx")]
+            Backbone::Onnx(b) => {
+                if b.is_quantised() {
+                    "onnxruntime/int8"
+                } else {
+                    "onnxruntime"
+                }
+            }
+        }
+    }
+
     pub fn embed_ids(&self, ids: Vec<u32>) -> Result<Vec<f32>, EmbeddingError> {
         let seq_len = ids.len();
         let device = self.model.device();
@@ -394,6 +576,91 @@ impl Embedder {
         let attention_mask =
             Tensor::ones((1, seq_len), DType::U32, device).map_err(EmbeddingError::Candle)?;
 
+        let sequence = self.model.forward(&input_ids, &attention_mask)?;
+        pool_and_normalize(&sequence, &attention_mask)
+    }
+
+    /// Embed many texts in one call, length-bucketed.
+    ///
+    /// NOT on the per-request serving path, and deliberately so: measured at
+    /// 0.24x naive and +6% at its length-sorted ceiling (docs/benchmarks/
+    /// onnx-ab.md), batching a single-forward encoder pays padding for a
+    /// throughput gain that is not there. An online coalescer would also have
+    /// to HOLD a request waiting for same-length peers, adding latency to a
+    /// routing decision that sits in front of generation.
+    ///
+    /// It is a real API because BULK callers -- eval harnesses, anchor
+    /// prototyping, offline re-scoring -- have no latency budget and do get the
+    /// +6%. Results come back in input order regardless of how they were
+    /// bucketed; a batch API that permuted its output would be a trap.
+    ///
+    /// Falls back to one-at-a-time on the candle backbone, which has no batched
+    /// forward: correctness first, and the caller's loop is no slower than
+    /// their own would have been.
+    pub fn embed_many(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        #[cfg(feature = "onnx")]
+        if let Backbone::Onnx(be) = &self.model {
+            let mut enc: Vec<(usize, Vec<u32>, Vec<u32>)> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let (ids, mask) = self
+                        .tokenizer
+                        .tokenize_with_mask(t)
+                        .map_err(EmbeddingError::Tokenizer)?;
+                    Ok((i, ids, mask))
+                })
+                .collect::<Result<_, EmbeddingError>>()?;
+            // Bucket by length so a short prompt does not pay for a long one.
+            enc.sort_by_key(|(_, ids, _)| ids.len());
+            let mut out = vec![Vec::new(); texts.len()];
+            for chunk in enc.chunks(BATCH_WIDTH) {
+                let rows: Vec<Vec<u32>> = chunk.iter().map(|(_, i, _)| i.clone()).collect();
+                let (_, l, hidden, data) = be.forward_batch(&rows).map_err(EmbeddingError::Onnx)?;
+                for (slot, (orig, ids, mask)) in chunk.iter().enumerate() {
+                    // Pool only this row's real tokens: the batch was padded to
+                    // `l`, and pooling the padding is the exact defect the
+                    // single-item path was fixed for.
+                    let base = slot * l * hidden;
+                    let mut acc = vec![0f32; hidden];
+                    let mut n = 0f32;
+                    for (t, &m) in mask.iter().enumerate().take(ids.len()) {
+                        if m == 0 {
+                            continue;
+                        }
+                        n += 1.0;
+                        for k in 0..hidden {
+                            acc[k] += data[base + t * hidden + k];
+                        }
+                    }
+                    let norm = (acc.iter().map(|x| x * x).sum::<f32>()).sqrt().max(1e-12);
+                    out[*orig] = acc.iter().map(|x| x / n / (norm / n)).collect();
+                }
+            }
+            return Ok(out);
+        }
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
+
+    /// As [`embed_ids`], with an explicit attention mask.
+    ///
+    /// Exists because `embed_ids` cannot know which of its IDs are padding --
+    /// an ID vector is just numbers. The text path has the mask and should pass
+    /// it; this is the seam that lets it.
+    pub fn embed_ids_masked(
+        &self,
+        ids: Vec<u32>,
+        mask: &[u32],
+    ) -> Result<Vec<f32>, EmbeddingError> {
+        let seq_len = ids.len();
+        if mask.len() != seq_len {
+            return Err(EmbeddingError::MissingField("attention_mask length"));
+        }
+        let device = self.model.device();
+        let input_ids =
+            Tensor::from_vec(ids, (1, seq_len), device).map_err(EmbeddingError::Candle)?;
+        let attention_mask = Tensor::from_vec(mask.to_vec(), (1, seq_len), device)
+            .map_err(EmbeddingError::Candle)?;
         let sequence = self.model.forward(&input_ids, &attention_mask)?;
         pool_and_normalize(&sequence, &attention_mask)
     }
@@ -433,10 +700,7 @@ impl Embedder {
     /// One forward, two outputs. Running the encoder again to get logits would
     /// double the cost of the single most expensive stage in the service -- the
     /// model forward is 99.4% of request latency (S-080).
-    pub fn embed_and_classify(
-        &self,
-        ids: Vec<u32>,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), EmbeddingError> {
+    pub fn embed_and_classify(&self, ids: Vec<u32>) -> Result<EmbeddingWithLogits, EmbeddingError> {
         let seq_len = ids.len();
         let device = self.model.device();
         let input_ids =
@@ -454,14 +718,88 @@ impl Embedder {
         Ok((embedding, logits))
     }
 
+    /// Run one encoder forward for a batch of tokenized inputs. Right padding
+    /// is masked in both attention and pooling; head outputs retain row order.
+    /// Padding uses an existing valid token ID whose value is masked out.
+    pub fn embed_and_classify_batch(
+        &self,
+        inputs: Vec<Vec<u32>>,
+    ) -> Result<Vec<EmbeddingWithLogits>, EmbeddingError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if inputs.len() == 1 {
+            return self
+                .embed_and_classify(inputs.into_iter().next().unwrap())
+                .map(|r| vec![r]);
+        }
+        // The ONNX backbone's serving `forward` is batch-1 (`[1, n]`): a
+        // `(B, W)` tensor reaching it is flattened into ONE sequence of `B*W`
+        // tokens. Its `forward_batch` is a measurement path with no serving
+        // parity evidence, so keep ONNX serial here, as the trait promises for
+        // backends without a batch implementation.
+        #[cfg(feature = "onnx")]
+        if matches!(self.model, Backbone::Onnx(_)) {
+            return inputs
+                .into_iter()
+                .map(|ids| self.embed_and_classify(ids))
+                .collect();
+        }
+        let batch = inputs.len();
+        let width = inputs.iter().map(Vec::len).max().unwrap();
+        if inputs.iter().any(Vec::is_empty) {
+            return Err(EmbeddingError::MissingField("nonempty token sequence"));
+        }
+        let mut ids = Vec::with_capacity(batch * width);
+        let mut masks = Vec::with_capacity(batch * width);
+        for row in &inputs {
+            ids.extend_from_slice(row);
+            ids.extend(std::iter::repeat_n(row[0], width - row.len()));
+            masks.extend(std::iter::repeat_n(1u32, row.len()));
+            masks.extend(std::iter::repeat_n(0u32, width - row.len()));
+        }
+        let device = self.model.device();
+        let ids = Tensor::from_vec(ids, (batch, width), device).map_err(EmbeddingError::Candle)?;
+        let mask =
+            Tensor::from_vec(masks, (batch, width), device).map_err(EmbeddingError::Candle)?;
+        let sequence = self.model.forward(&ids, &mask)?;
+        // Pool and normalize each row using the exact single-input routine.
+        let mut output = Vec::with_capacity(batch);
+        for i in 0..batch {
+            let hidden = sequence.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let row_mask = mask.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let row_ids = ids.narrow(0, i, 1).map_err(EmbeddingError::Candle)?;
+            let vector = pool_and_normalize(&hidden, &row_mask)?;
+            let logits = match &self.head {
+                Some(head) => Some(head.logits(&self.model, &row_ids, &row_mask, &hidden)?),
+                None => None,
+            };
+            output.push((vector, logits));
+        }
+        Ok(output)
+    }
+
     /// Embed `text`: tokenize, run the model forward, and mean-pool the
     /// sequence dimension (masked by the attention mask) into the final
     /// embedding vector.
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
-        let ids = self.tokenize(text)?;
-        self.embed_ids(ids)
+        // Use the tokenizer's OWN mask rather than assuming all-ones. On a
+        // BatchLongest ModelCar the two are identical; on a Fixed-padding one
+        // they are not, and the difference is a silently wrong embedding.
+        let (ids, mask) = self
+            .tokenizer
+            .tokenize_with_mask(text)
+            .map_err(EmbeddingError::Tokenizer)?;
+        self.embed_ids_masked(ids, &mask)
     }
 }
+
+/// Rows per batched forward in [`Embedder::embed_many`].
+///
+/// 8 because the measured curve peaks at 2-4 and is still break-even at 8,
+/// while larger batches lose to padding even after length-sorting (0.73x at 16).
+#[cfg(feature = "onnx")]
+const BATCH_WIDTH: usize = 8;
 
 /// Masked mean-pool then L2-normalize, as `modules.json` declares.
 ///
@@ -506,7 +844,7 @@ mod tests {
     ///
     /// Detection is on `model_type`, the field the HF ecosystem already uses to
     /// pick an architecture, rather than on sniffing tensor names: a
-    /// mis-detected backbone would still load many shared tensors and then emit
+    /// misidentified backbone would still load many shared tensors and then emit
     /// silently wrong embeddings, which is the failure mode this project can
     /// least afford (see the cosine-similarity normalisation incident).
     #[test]
@@ -575,6 +913,58 @@ mod tests {
     /// YaRN is now HONOURED by the vendored ModernBERT, so a Vela checkpoint
     /// must load. Before vendoring this was refused; the refusal was correct
     /// then and would be wrong now.
+    /// A `Fixed`-padding tokenizer must be REFUSED, not served.
+    ///
+    /// Stock `sentence-transformers/all-MiniLM-L6-v2` ships exactly this, so
+    /// the hazard is one `hack/fetch-model` away rather than hypothetical.
+    #[test]
+    fn u120_fixed_padding_tokenizer_is_refused() {
+        let strategy = crate::tokenizer::Tokenizer::padding_strategy(
+            r#"{"padding":{"strategy":{"Fixed":128},"pad_id":0}}"#,
+        );
+        assert_eq!(strategy.as_deref(), Some("fixed"));
+        assert!(
+            strategy.as_deref() != Some("batchlongest"),
+            "a Fixed strategy must not be mistaken for the one we can honour"
+        );
+    }
+
+    /// `BatchLongest` is the configuration every production ModelCar uses and
+    /// the only one the ID path can serve correctly. It must keep loading.
+    #[test]
+    fn u121_batchlongest_is_accepted() {
+        assert_eq!(
+            crate::tokenizer::Tokenizer::padding_strategy(
+                r#"{"padding":{"strategy":"BatchLongest","pad_id":0}}"#
+            )
+            .as_deref(),
+            Some("batchlongest")
+        );
+        // No padding block at all is also fine: nothing to honour.
+        assert!(crate::tokenizer::Tokenizer::padding_strategy(r#"{}"#).is_none());
+        assert!(crate::tokenizer::Tokenizer::padding_strategy(r#"{"padding":null}"#).is_none());
+    }
+
+    /// A mask of the wrong length must be rejected rather than silently
+    /// broadcast or truncated -- a mask that does not line up with the IDs
+    /// pools the wrong tokens.
+    #[test]
+    fn u122_mask_length_must_match_ids() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/onnx-mini");
+        if !dir.join("model.safetensors").exists() {
+            return;
+        }
+        let e = Embedder::load(
+            dir.join("config.json"),
+            dir.join("model.safetensors"),
+            dir.join("tokenizer.json"),
+            dir.join("1_Pooling/config.json"),
+        )
+        .expect("fixture");
+        assert!(e.embed_ids_masked(vec![2, 5, 3], &[1, 1]).is_err());
+        assert!(e.embed_ids_masked(vec![2, 5, 3], &[1, 1, 1]).is_ok());
+    }
+
     #[test]
     fn u077b_yarn_checkpoints_now_load() {
         let vela = r#"{

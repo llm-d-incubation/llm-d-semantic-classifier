@@ -1,0 +1,38 @@
+name: onnx
+# The ONNX backend is compiled by `make verify` (--all-features) but its parity
+# suite SKIPS without ONNX Runtime, and a skipped test is green. Without this job
+# the encoder backend would be continuously compiled and never continuously
+# verified -- which is how a second serving path silently drifts from the first.
+on:
+  push:
+    branches: ["agent/**", "main", "onnx-experimentation"]
+  pull_request:
+    branches: ["main"]
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    env:
+      ORT_VERSION: "1.30.0"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+      - name: onnxruntime
+        # `load-dynamic`, so the library is fetched here rather than by a build
+        # script. A build that can hang on a download does not belong in CI --
+        # the `download-binaries` feature stalled for 63 minutes on 1.6s of CPU.
+        run: |
+          curl -sSfL -o ort.tgz \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz"
+          tar xzf ort.tgz
+          echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ORT_VERSION}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+      - name: parity (must RUN, not skip)
+        # REQUIRE_TESTS turns a missing library into a failure instead of a
+        # silent green, so this job cannot quietly stop testing anything.
+        env:
+          LLM_D_SC_ONNX_REQUIRE_TESTS: "1"
+        run: cargo test --release --features onnx --test onnx_parity -- --nocapture

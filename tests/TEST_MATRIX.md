@@ -12,6 +12,7 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | U-004 | duplicate classifier ID rejected | 0.1 |
 | U-005 | invalid model path rejected | 0.1 |
 | U-006 | immutable revision required in production profile | 0.20 |
+| U-007 | cache eviction configuration defaults to FIFO and validates FIFO/LRU | 0.22 |
 | U-010 | classification response schema contains no final route/endpoint | 0.1 |
 | U-011 | unknown signal explicit error | 0.1 |
 | U-012 | empty input follows contract | 0.1 |
@@ -32,12 +33,12 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | U-035 | shutdown stops admission and drains configured in-flight work | 0.20 |
 | U-036 | one runtime error cannot poison unrelated requests | 0.20 |
 | U-040 | exact cache hit bypasses tokenizer and runtime | 0.1 |
-| U-041 | identical concurrent misses coalesce/bound duplicate forwards; coalesced waiters counted as `cache_coalesced` | 0.1 |
+| U-041 | identical concurrent misses coalesce/bound duplicate forwards, including overlapping batches; coalesced waiters counted as `cache_coalesced` | 0.1 |
 | U-042 | cache key changes with model/classifier revision | 0.1 |
 | U-043 | cache key changes with tokenizer revision | 0.1 |
 | U-044 | cache key changes with taxonomy/prototype revision | 0.1 |
 | U-045 | cache key changes with preprocessing contract | 0.20 |
-| U-046 | cache capacity/eviction works under concurrency | 0.22 |
+| U-046 | FIFO/LRU cache capacity and eviction work under concurrency | 0.22 |
 | U-047 | stale revision never returned after activation change | 0.22 |
 | U-048 | insufficient context yields abstain, not benign label | 0.22 |
 | U-049 | full-context recomputation after cache loss matches prior result tolerance | 0.22 |
@@ -46,7 +47,7 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | U-061 | pooling output matches trusted reference tolerance | 0.1 |
 | U-062 | embedding dimension matches model contract | 0.1 |
 | U-063 | embedding normalization matches classifier definition | 0.1 |
-| U-064 | prototype/anchor ranking deterministic | 0.1 |
+| U-064 | prototype/anchor/head ranking deterministic and covers every class | 0.1 |
 | U-065 | deterministic tie rule for top-k | 0.1 |
 | U-066 | max-length truncation deterministic | 0.1 |
 | U-067 | golden fixture output matches reference | 0.1 |
@@ -122,12 +123,15 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | I-073 | served ranking is semantically correct, not merely populated | 0.1 |
 | I-074 | custom classifier definition supplied by path is served | 0.1 |
 | I-090 | executor workers run forwards in parallel, not merely admit them | 0.1 |
-| I-091 | single-worker executor is observably serial (control for I-090) | 0.1 |
+| I-091 | single-worker executor is observably serial (control for I-090); queued batches are bounded and never wait to fill | 0.1 |
 | I-092 | accept counter observes reconnection (control for I-002) | 0.1 |
 | I-095 | gRPC validates requested signal against the loaded runtime | 0.1 |
 | I-100 | source change does not invalidate the dependency build layer; manifest change does | 0.1 fix |
 | I-101 | built image contains both expected binaries, executable | 0.1 fix |
 | I-102 | built image reaches READY from a ModelCar and classifies correctly | 0.1 fix |
+| I-103 | `--no-default-features` library graph (normal + build) excludes tonic/prost/tonic-prost(-build)/axum/tokio/tokio-stream | 0.24 |
+| I-104 | embedder import set (Praxis filter) compiles against `--no-default-features` | 0.24 |
+| I-105 | default feature set still builds every server binary | 0.24 |
 | I-080 | latency decomposition metrics visible | 0.1 |
 | I-081 | overload counter increments | 0.20 |
 | I-085 | trace capture has IDs/hashes but no raw prompt | 0.1 |

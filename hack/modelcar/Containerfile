@@ -12,5 +12,9 @@
 # the copy fails with "Permission denied" on any nested path. Modes are set on
 # the build context instead (dirs 0555, files 0444) and preserved by COPY.
 FROM registry.access.redhat.com/ubi9/ubi-micro
+# Everything under models/ ships, so an ONNX export produced by
+# `hack/export-onnx <model-dir>` is picked up automatically: llm-d-sc prefers
+# onnx/model.onnx when built with --features onnx. Run the export BEFORE
+# building, or the image carries the safetensors path only.
 COPY models/ /models/
 USER 65534

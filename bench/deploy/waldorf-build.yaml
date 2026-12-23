@@ -1,0 +1,39 @@
+# Rust builder on Waldorf. Same pattern as the ARO bench: build onto the shared
+# RWX PVC and exec the binary from a thin pod, so no registry round trip.
+#
+# CARGO_TARGET_DIR is on an emptyDir, not the PVC: rustc writes tens of
+# thousands of small files and a shared network filesystem makes that
+# pathologically slow.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: onnx-build
+  namespace: cnuland-dev
+  labels: {app: llm-d-sc-bench, component: onnx-build}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: build
+      image: rust:1-bookworm
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends protobuf-compiler build-essential pkg-config ca-certificates
+          echo BUILDER-READY
+          sleep infinity
+      env:
+        - {name: CARGO_TARGET_DIR, value: /build/target}
+        - {name: CARGO_HOME, value: /build/cargo}
+      volumeMounts:
+        - {name: work, mountPath: /work}
+        - {name: build, mountPath: /build}
+      resources:
+        requests: {cpu: "8", memory: 8Gi}
+        limits:   {cpu: "16", memory: 16Gi}
+  volumes:
+    - name: work
+      persistentVolumeClaim: {claimName: bench-workspace}
+    - name: build
+      emptyDir: {}

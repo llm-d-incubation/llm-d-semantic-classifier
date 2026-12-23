@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! AC-009 proving tests (integration): dummy gateway consumes a response over
 //! persistent gRPC.
 //!

@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Benchmark-harness mechanics tests (AC-011 prerequisite instrumentation).
 //!
 //! These tests prove the RTT-DISTRIBUTION CAPTURE HARNESS itself — the

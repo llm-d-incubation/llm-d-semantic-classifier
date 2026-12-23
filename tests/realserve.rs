@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Real served-path integration (AC-002/AC-003/AC-004).
 //!
 //! Proves the PRODUCTION binary's real model lifecycle end to end: read the

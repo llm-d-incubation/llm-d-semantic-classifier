@@ -142,10 +142,18 @@ never routes traffic to a cold instance.
 to your own definition, and the model directory must match the classifier it was
 calibrated against. See [docs/classifiers.md](docs/classifiers.md).
 
-Scores are cosine similarities against labelled anchors, not probabilities. They
-are comparable WITHIN one response, which is what makes the margin between the
-top two labels meaningful, but they are not calibrated across models or
-taxonomies and should not be read as confidence in a statistical sense.
+The exact-result cache uses bounded FIFO eviction by default. Set
+`LLM_D_SC_CACHE_EVICTION=lru` to opt into least-recently-used eviction for a
+workload with a reusable hot set. The only accepted values are `fifo` and `lru`;
+an invalid explicit value prevents startup rather than silently changing policy.
+
+Scores depend on the artifact: embedding-only models return cosine similarities
+against labelled anchors; models with a usable trained classification head return
+softmax probabilities over all head classes. Both paths return every class,
+ranked highest first. `top_k` controls the number of nearest anchors averaged per
+label, not the number of returned classes. Scores are not necessarily calibrated
+across models or taxonomies; a softmax probability alone does not establish
+statistical confidence.
 
 **Optional: semantic result cache.** Off by default, and not even compiled into
 the default build. The built-in exact-match cache only reuses a label for the
@@ -265,6 +273,12 @@ Deployment manifests live in [`deploy/`](deploy/). The container build
 ([`Containerfile`](Containerfile)) ships **no model**. The classifier arrives as
 a separate OCI artifact.
 
+The server handles SIGTERM and Ctrl-C with graceful shutdown. It stops readiness
+and new inference admission, then drains accepted requests and worker threads.
+`LLM_D_SC_SHUTDOWN_GRACE_SECS` sets the drain limit (default: 25 seconds); keep
+it below the Pod's `terminationGracePeriodSeconds` so Kubernetes leaves time
+for process exit.
+
 ## Architecture
 
 ```text
@@ -289,6 +303,15 @@ a separate OCI artifact.
                  ▼
    tokenize → transformer → pooling → normalize → rank
 ```
+
+**Optional: queued inference batching.** Set `LLM_D_SC_INFERENCE_BATCH_SIZE=8`
+to let each inference worker collect up to eight requests already waiting in the
+bounded queue (supported range 1–32, default 1). Workers never wait for a batch
+to fill. Exact hits and duplicate misses are removed before the masked Candle
+forward. Admission remains bounded per request. Mixed input lengths can waste
+padding work, so measure your workload before enabling; see the
+[batching benchmark](specs/0.21-performance/batching/README.md). Set the value to
+`1` to disable batching.
 
 An optional semantic (L2) cache tier can sit behind the exact-result cache: on a
 miss, once the prompt is embedded, a similar-enough prior prompt returns its
@@ -406,3 +429,32 @@ through [SECURITY.md](SECURITY.md), not public issues.
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+
+## Known integrations
+
+### Cascade Compression
+
+[Cascade Compression](https://github.com/jkershawrh/cascade-compression)
+is a signal-compression engine that uses llm-d-sc as a margin-gated CPU
+fast path within a three-tier classification pipeline. Cascade routes
+the repetitive majority of operational signals (Kubernetes events,
+Ansible task outcomes, IoT telemetry) through deterministic tiers;
+llm-d-sc serves the confident remainder on CPU; the LLM handles only
+what anchor similarity cannot discriminate.
+
+**Measured on 160 adjudicated production signals** (Kubernetes event
+stream, multi-tenant demo platform): llm-d-sc anchor-based
+classification achieved 55% agreement with human adjudication —
+equivalent to a 3-model judge panel (55.6%). Needs_attention recall:
+91%. Deployed as a margin-gated fast path: confident anchor matches
+are served on CPU (zero model calls); ambiguous cases fall through to
+the LLM fact-extraction rubric.
+
+In the full pipeline (nano tier + value rules + llm-d-sc + LLM): 92%
+end-to-end signal elimination with zero dangerous misses on a 24-hour
+platform pilot.
+
+See the [Cascade Compression README](https://github.com/jkershawrh/cascade-compression)
+and the
+[platform pilot case study](https://github.com/jkershawrh/cascade-compression/blob/main/docs/case-study-platform-pilot.md)
+for full architecture and measured results.

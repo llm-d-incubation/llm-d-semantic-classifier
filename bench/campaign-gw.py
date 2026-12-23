@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Gateway arms: the same knee/scaling sweep, but through Praxis.
+
+Two listeners, identical chains except how the cluster is chosen:
+  :8080 ai-routing  -> llm_d_sc filter classifies, then routes
+  :8081 baseline    -> static router, always small
+
+The delta between them is the cost of deciding semantically. It is reported
+alongside the routed_small/routed_large split, because that delta conflates two
+things -- the classification round trip, and the fact that semantic routing
+deliberately sends some traffic to the slower tier. Without the split you cannot
+tell a slow classifier from a correctly-routed heavy prompt.
+"""
+import json, os, re, statistics, subprocess, sys, time
+
+NS = os.environ.get("BENCH_NS", "scbench")
+KCTL = ["oc", "-n", NS]
+DRIVER = "sc-driver"
+DUR = int(os.environ.get("BENCH_DUR", "35"))
+WARM = int(os.environ.get("BENCH_WARM", "8"))
+CONC = int(os.environ.get("BENCH_CONC", "64"))
+RATES = [int(x) for x in os.environ.get("BENCH_RATES", "25,50,100,150,250,400,600,900").split(",")]
+# The frozen benchmark corpus.
+#
+# /work/corpus.jsonl is NOT shuffled -- it is length-stratified by position.
+# Measured over 3000-row windows: mean text length is 539 chars at offset 0,
+# 1353 at 50k, 1628 at 120k and 1718 at 190k, and the median goes 77 -> 582.
+# Classification cost tracks token count up to the model's sequence cap, so the
+# slice you read IS most of the workload definition.
+#
+# Two defects followed from that. campaign.py drew a per-arm offset from
+# `hash(label) % 190000`, which (a) gave every rung of the rate ladder a
+# different workload, so the ladder confounded offered rate with input size,
+# and (b) is not even reproducible, because Python randomises string hashes per
+# process. The gateway and vSR campaigns meanwhile pinned offset 0, the
+# shortest texts in the file, so their numbers were comparable to each other
+# but not to the direct arm and not representative of the corpus.
+#
+# corpus-bench.jsonl is a deterministic (fixed-seed) shuffle of the whole file,
+# read from offset 0 by every arm of every stack. One workload definition, the
+# same for all of them, representing the real length mixture.
+CORPUS = os.environ.get("BENCH_CORPUS", "/work/corpus-bench.jsonl")
+
+# Always-cold by default.
+#
+# llm-d-sc runs with LLM_D_SC_CACHE=exact, and the driver reuses corpus indices
+# across arms, so without --unique a rate ladder measures a progressively warmer
+# cache as well as a progressively heavier load -- a bias that grows along the
+# ladder and pushes the apparent knee later and softer. Verified on an idle
+# classifier against one identical 250-char corpus: p50 1.73ms cache-warm vs
+# 11.46ms always-cold, a 6.6x gap, larger than most effects being resolved here.
+#
+# BENCH_UNIQUE=0 runs the cache-warm variant deliberately, as its own arm. The
+# gap between the two IS the cache's value; neither number alone is the answer.
+UNIQUE = os.environ.get("BENCH_UNIQUE", "1") not in ("0", "false", "no", "")
+UNIQ_ARG = ["--unique"] if UNIQUE else []
+
+# Overridable output path. Hardcoding it is what let reruns of campaign-vsr.py
+# overwrite its own always-cold ladder twice; do not repeat that here.
+OUT = os.environ.get("GW_OUT", "bench/results/campaign-gw.json")
+
+COUNTER = re.compile(r"served=(\d+)")
+
+
+def sh(a, t=600):
+    return subprocess.run(a, capture_output=True, text=True, timeout=t)
+
+
+def pods():
+    o = sh(KCTL + ["get", "endpoints", "llm-d-sc-headless", "-o",
+                   "jsonpath={.subsets[*].addresses[*].targetRef.name}"]).stdout
+    return [x for x in o.split() if x]
+
+
+def served(ps):
+    tot = 0
+    for p in ps:
+        m = COUNTER.findall(sh(KCTL + ["logs", p, "--tail=250"]).stdout)
+        if not m:
+            return None
+        tot += int(m[-1])
+    return tot
+
+
+def per_pod(ps):
+    """Per-pod cumulative counters, sampled before and after an arm.
+
+    The DELTA is what matters. Comparing raw cumulative counters across pods is
+    meaningless whenever their lifetimes differ: in the 2-replica arm the
+    long-lived pod read 116,386 and the freshly added one 6,544, which looks
+    like 17.8:1 pinning and is really just 28 minutes of head start. The deltas
+    showed ~49/51, i.e. balanced.
+    """
+    out = {}
+    for p in ps:
+        m = COUNTER.findall(sh(KCTL + ["logs", p, "--tail=250"]).stdout)
+        out[p] = int(m[-1]) if m else None
+    return out
+
+
+def drain(ps, quiet=6, timeout=180):
+    t0, last, stable = time.time(), served(ps), 0
+    while time.time() - t0 < timeout:
+        time.sleep(3)
+        cur = served(ps)
+        if cur is not None and cur == last:
+            stable += 3
+            if stable >= quiet:
+                return
+        else:
+            stable = 0
+        last = cur
+
+
+def rate_sample(ps, window=6, n=4):
+    rates, prev, tp = [], served(ps), time.time()
+    for _ in range(n):
+        time.sleep(window)
+        cur, tc = served(ps), time.time()
+        if prev is None or cur is None:
+            return None, None
+        rates.append((cur - prev) / (tc - tp))
+        prev, tp = cur, tc
+    mid = sorted(rates)[1:-1] or rates
+    sp = round((max(rates) - min(rates)) / max(statistics.mean(rates), 1e-9) * 100, 1)
+    return round(statistics.mean(mid), 1), sp
+
+
+ENGINE = (None, None)
+
+
+def resident_engine():
+    """(model_dir, disable_onnx) of the classifier these arms will measure.
+
+    The gateway campaigns never patch the classifier's env -- they only scale
+    replicas -- so they inherit whatever engine the direct campaign left
+    resident, which is `onnx-int8`, the last engine in its scale phase. That is
+    the right choice (the fastest classifier makes the DATA PLANE the
+    bottleneck, which is what these arms isolate) but it must be recorded
+    rather than inferred, so it is stamped into every row.
+
+    Scaling alone changes no pod template, so there is only ever one
+    ReplicaSet and these arms cannot hit the mixed-fleet defect (XS-11).
+    """
+    ps = pods()
+    if not ps:
+        return (None, None)
+    o = sh(KCTL + ["get", "pod", ps[0], "-o", "json"]).stdout
+    try:
+        env = {e["name"]: e.get("value")
+               for e in json.loads(o)["spec"]["containers"][0].get("env", [])}
+    except Exception:
+        return (None, None)
+    return (env.get("LLM_D_SC_MODEL_DIR"), env.get("LLM_D_SC_DISABLE_ONNX"))
+
+
+def arm(listener, port, rate, replicas):
+    ps = pods()
+    drain(ps)
+    before = per_pod(ps)
+    label = f"gw-{listener}-r{replicas}-rate{rate}"
+    proc = subprocess.Popen(
+        KCTL + ["exec", DRIVER, "--", "/work/bin/llm-d-sc-load", "--mode", "http",
+                "--target", f"praxis.{NS}.svc.cluster.local:{port}",
+                "--path", "/v1/chat/completions",
+                "--concurrency", str(CONC), "--duration-secs", str(DUR),
+                "--warmup-secs", str(WARM), "--rate", str(rate),
+                *UNIQ_ARG, "--corpus", CORPUS, "--label", label],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    time.sleep(WARM + 4)
+    srate, spread = rate_sample(ps) if listener == "ai" else (None, None)
+    try:
+        cj = json.loads(proc.communicate(timeout=DUR + 300)[0].strip().splitlines()[-1])
+    except Exception:
+        cj = {}
+        proc.kill()
+    # run_nonce comes from the driver and identifies the text sequence this arm
+    # actually sent. Two arms with the same nonce would have sent identical
+    # texts, which is exactly the cache-contamination bug this guards against.
+    after = per_pod(ps)
+    delta = {k: (after.get(k) or 0) - (before.get(k) or 0) for k in after}
+    row = dict(per_pod_served=delta, unique_texts=UNIQUE, classifier_model_dir=ENGINE[0], classifier_onnx_off=ENGINE[1], run_nonce=cj.get("run_nonce"), stack="praxis", listener=listener, replicas=replicas, offered_rate=rate,
+               classifier_cls_per_sec=srate, spread_pct=spread,
+               gateway_rps=cj.get("client_throughput_per_sec"),
+               completed=cj.get("completed"), errors=cj.get("errors"),
+               routed_small=cj.get("routed_small"), routed_large=cj.get("routed_large"),
+               mean_ms=cj.get("mean_ms"), p50_ms=cj.get("p50_ms"), p90_ms=cj.get("p90_ms"),
+               p95_ms=cj.get("p95_ms"), p99_ms=cj.get("p99_ms"), max_ms=cj.get("max_ms"))
+    print(json.dumps(row), flush=True)
+    return row
+
+
+def main():
+    global ENGINE
+    ENGINE = resident_engine()
+    print(f"# classifier under test: model_dir={ENGINE[0]} disable_onnx={ENGINE[1]}", flush=True)
+    rows = []
+    # Throwaway first arm, not recorded: the first load a freshly rolled-out
+    # replica sees pays page-cache, allocator and ONNX-session-build costs that
+    # have nothing to do with offered rate, and it lands on the cheapest rung of
+    # the ladder where it is most misleading.
+    arm("ai", 8080, RATES[0], 1)
+
+    for listener, port in (("ai", 8080), ("baseline", 8081)):
+        for r in RATES:
+            rows.append(arm(listener, port, r, len(pods())))
+            json.dump(rows, open(OUT, "w"), indent=2)
+    # scaling on the semantic listener only; the static one does not touch the
+    # classifier, so replica count cannot move it.
+    over = RATES[-1]
+    for reps in (2, 3):
+        sh(KCTL + ["scale", "deployment", "llm-d-sc", f"--replicas={reps}"])
+        sh(KCTL + ["rollout", "status", "deployment/llm-d-sc", "--timeout=600s"], t=660)
+        time.sleep(10)
+        rows.append(arm("ai", 8080, over, len(pods())))
+        json.dump(rows, open(OUT, "w"), indent=2)
+    print("\nwrote bench/results/campaign-gw.json")
+
+
+if __name__ == "__main__":
+    main()
