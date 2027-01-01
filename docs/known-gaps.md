@@ -42,7 +42,7 @@ acceptance criterion, every required test ID, and its execution status.
 | Gap | Impact | Phase |
 | --- | --- | --- |
 | Stage percentiles are bucketed approximations | per-stage p50/p95/p99 are now recorded in fixed log-scale histograms; a reported quantile is within 12.5% of the true sample and buckets report their lower bound | 0.2 |
-| No metrics export | no Prometheus or OpenTelemetry endpoint yet. Per-stage percentiles are logged to stderr on an interval as an interim measure | 0.3 |
+| Overload is not visible in metrics | `/metrics` has no queue depth, rejected or failed requests, or model and classifier revision, so latency can look healthy while requests are being rejected. There is no OpenTelemetry export | 0.30 |
 
 ## Validation
 
@@ -67,6 +67,7 @@ Listed so the history is legible rather than quietly rewritten.
 | Only cumulative latency sums were recorded | per-stage histograms with p50/p95/p99 (`U-086` through `U-089`) |
 | Queued inference continued after its caller gave up | expired or cancelled queued jobs are skipped and counted (`I-092`, `I-093`; PR #29) |
 | Shutdown dropped accepted inference work | SIGTERM stops readiness and admission, gracefully stops gRPC, and joins drained inference workers (`U-035`, `I-013`, `R-015`) |
+| No metrics export | `/metrics` serves the latency histograms and counters in the Prometheus text format (`U-140` through `U-142`, `I-106`) |
 
 ## Reporting a gap
 

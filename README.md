@@ -279,6 +279,10 @@ and new inference admission, then drains accepted requests and worker threads.
 it below the Pod's `terminationGracePeriodSeconds` so Kubernetes leaves time
 for process exit.
 
+`http://<host>:8080/metrics` serves latency histograms and cache counters in the
+Prometheus text format. `LLM_D_SC_HTTP_LISTEN` changes the address (default:
+`0.0.0.0:8080`).
+
 ## Architecture
 
 ```text

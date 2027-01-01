@@ -74,6 +74,9 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | U-101 | the default classifier is a built-in | 0.1 |
 | U-102 | a label with no anchors is rejected at load | 0.1 |
 | U-103 | unknown classifier name rejected, listing available names | 0.1 |
+| U-140 | Prometheus page matches the published names, labels, help text and bounds | 0.30 |
+| U-141 | bucket counts are exact around every exported bound; overflow is only in `+Inf` | 0.30 |
+| U-142 | empty registry exports every series as zero | 0.30 |
 
 ## Protocol/integration
 
@@ -132,6 +135,7 @@ Test IDs are evidence anchors. Each version's `test-plan.md` selects the require
 | I-103 | `--no-default-features` library graph (normal + build) excludes tonic/prost/tonic-prost(-build)/axum/tokio/tokio-stream | 0.24 |
 | I-104 | embedder import set (Praxis filter) compiles against `--no-default-features` | 0.24 |
 | I-105 | default feature set still builds every server binary | 0.24 |
+| I-106 | a served request is visible in an HTTP scrape of `/metrics`, without request text or IDs | 0.30 |
 | I-080 | latency decomposition metrics visible | 0.1 |
 | I-081 | overload counter increments | 0.20 |
 | I-085 | trace capture has IDs/hashes but no raw prompt | 0.1 |
