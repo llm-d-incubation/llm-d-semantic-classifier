@@ -14,9 +14,12 @@
 //! a metrics registry recording per-request queue/tokenize/forward/total latency
 //! and cache hit/miss counters exists — that is the expected RED for this slice.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use llm_d_sc::grpc::classify::{ClassifyClient, ClassifyServer};
+use llm_d_sc::http::{HttpServer, SharedReadiness};
 use llm_d_sc::metrics::{LatencyStage, Metrics, MetricsSnapshot};
 
 /// U-080 (AC-012): queue/tokenize/forward/total metrics are emitted.
@@ -144,4 +147,45 @@ fn i080_latency_decomposition_metrics_visible() {
         snap.cache_hits >= 1,
         "the repeated context must be counted as a cache hit"
     );
+}
+
+#[test]
+fn i106_served_request_is_visible_in_an_http_scrape() {
+    let server = ClassifyServer::bind("127.0.0.1:0").expect("classify server must bind");
+    let http = HttpServer::spawn("127.0.0.1:0", server.metrics(), SharedReadiness::new(true))
+        .expect("http server must bind");
+    let mut client = ClassifyClient::connect(server.local_addr()).expect("client must connect");
+    client
+        .classify(llm_d_sc::grpc::classify::ClassifyRequest {
+            request_id: "req-scraped".to_string(),
+            session_id: "sess-scraped".to_string(),
+            context: "a context that must not reach the metrics page".to_string(),
+            signals: Vec::new(),
+            context_completeness: Default::default(),
+        })
+        .expect("classify must succeed");
+
+    let mut stream = TcpStream::connect(http.local_addr()).expect("must connect to http server");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.contains("content-type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+        "{response}"
+    );
+    assert!(
+        response.contains("\nllm_d_sc_cache_lookups_total{result=\"miss\"} 1\n"),
+        "{response}"
+    );
+    assert!(
+        response.contains("\nllm_d_sc_request_duration_seconds_count 1\n"),
+        "{response}"
+    );
+    for private in ["req-scraped", "sess-scraped", "must not reach"] {
+        assert!(!response.contains(private), "{private} leaked");
+    }
 }

@@ -12,6 +12,8 @@
 //! and accumulators, so a cache hit observed through one clone is reflected in
 //! every clone.
 
+pub mod prometheus;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,7 +47,7 @@ const BUCKETS: usize = OCTAVES * SUB_BUCKETS;
 /// distribution, and a long-lived service cannot retain every sample, so the
 /// distribution is kept in bounded log-scale buckets (about 2.6 KB per stage,
 /// constant regardless of request count).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Histogram {
     buckets: Box<[u64; BUCKETS]>,
     count: u64,
@@ -94,6 +96,11 @@ impl Histogram {
         self.buckets[Self::index(us)] += 1;
         self.count += 1;
         self.max_us = self.max_us.max(us);
+    }
+
+    /// Samples below `us`, exact only when `us` is a bucket edge.
+    fn count_below(&self, us: u64) -> u64 {
+        self.buckets[..Self::index(us)].iter().sum()
     }
 
     /// The value at quantile `q` (0.0..=1.0), reported as the lower bound of the
@@ -164,7 +171,7 @@ pub struct Metrics {
 }
 
 /// The mutable accumulator state guarded by [`Metrics`].
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Inner {
     queue: Duration,
     tokenize: Duration,
